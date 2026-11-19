@@ -1,10 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ModelInfo } from '@github/copilot-sdk';
+import type { Model } from '@microsoft/copilot-sdk';
 import { sendConfigMenu, sendModelPicker, sendReasoningMenu, handleConfigCallback } from '../config-menu.js';
 import { DEFAULT_CONFIG, type ChatConfig } from '../config-store.js';
 
-function model(id: string, supportedReasoningEfforts: ModelInfo['supportedReasoningEfforts'] = ['low', 'high']): ModelInfo {
+function model(id: string, supportedReasoningEfforts: Model['supportedReasoningEfforts'] = ['low', 'high']): Model {
   return {
     id,
     name: id,
@@ -27,7 +27,7 @@ function createDeps(initialConfig?: Partial<ChatConfig>) {
     deletedSessionStoreKeys: [] as string[],
     getSessionCalls: 0,
     suspendCalls: 0,
-    models: [] as ModelInfo[],
+    models: [] as Model[],
     listModelsError: null as Error | null,
     listModelsCalls: 0,
   };

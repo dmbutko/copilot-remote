@@ -1,5 +1,5 @@
 // Copilot Remote — Telegram ↔ Copilot SDK bridge
-import { ModelUnavailableError, Session } from './session.js';
+import { ModelUnavailableError, Session, TurnAbortedError } from './session.js';
 import type {
   FileAttachment,
   SessionStreamEvent,
@@ -7,7 +7,7 @@ import type {
   SubagentStartEvent,
 } from './session.js';
 import type { Client, MessageOptions, Button } from './client.js';
-import type { PermissionRequest } from '@github/copilot-sdk';
+import type { PermissionRequest } from '@microsoft/copilot-sdk';
 import { MockTelegramHarness } from './testing/mock-telegram-harness.js';
 import { TelegramClient } from './telegram.js';
 import { SessionStore } from './store.js';
@@ -32,13 +32,14 @@ import {
 } from './restart-manager.js';
 import { acquireSingleInstanceLock, createInstanceOwner } from './single-instance.js';
 import { finalizeStreamResponse } from './stream-lifecycle.js';
-import type { ModelInfo } from '@github/copilot-sdk';
+import type { Model } from '@microsoft/copilot-sdk';
 import { describeOverride, modelId, overrideFooter, resolveModel, resolveReasoning } from './chat-model.js';
 import type { ChatModelRequest, ChatModelResult } from './tools.js';
 import {
   extractAssistantPlan,
   formatSubagentStatus,
   formatToolStatus,
+  appendShellOutput,
   reasoningTail,
 } from './status-summary.js';
 import { ToolStatusState } from './tool-status-state.js';
@@ -443,16 +444,22 @@ async function main(): Promise<void> {
       };
     }
 
-    const models = await session.listModels();
+    const models = await session.listModels(config.provider);
     const current = configStore.get(chatId);
 
     let targetModel = current.model;
-    if (req.model) {
+    if (config.provider) {
+      // BYOK gateways accept pass-through aliases which need not appear in any catalogue.
+      // switchTo below must still succeed before we persist the selection.
+      targetModel = (req.model ?? targetModel).trim();
+      if (!targetModel) return { ok: false, message: 'Specify the provider model or deployment ID.' };
+    } else if (req.model) {
       const r = resolveModel(req.model, models);
       if ('error' in r) return { ok: false, message: r.error };
       targetModel = r.id;
     }
-    const info = models.find((m) => modelId(m) === targetModel);
+    const info = models.find((m) => modelId(m) === targetModel || (config.provider && modelId(m) === `bridge/${targetModel}`))
+      ?? (config.provider ? { id: targetModel, supportedReasoningEfforts: undefined } : undefined);
     if (!info) return { ok: false, message: `Model "${targetModel}" is not available.` };
 
     // Effort is validated against the TARGET model, not the outgoing one.
@@ -502,10 +509,10 @@ async function main(): Promise<void> {
    * omits the pin authorises clearing — a lookup failure never auto-resets.
    */
   async function clearRetiredPin(chatId: string): Promise<void> {
-    if (!configStore.hasOverrides(chatId)) return;
+    if (config.provider || !configStore.hasOverrides(chatId)) return;
     const pinned = configStore.get(chatId).model;
     if (!pinned) return;
-    let models: ModelInfo[];
+    let models: Model[];
     try {
       models = await Session.listModelsFresh({
         binary: bin,
@@ -698,7 +705,7 @@ async function main(): Promise<void> {
       cliUrl: config.cliUrl,
       model: c.model,
       autopilot: c.autopilot,
-      reasoningEffort: c.reasoningEffort ? (c.reasoningEffort as 'low' | 'medium' | 'high' | 'xhigh') : undefined,
+      reasoningEffort: c.reasoningEffort || undefined,
       contextTier: c.contextTier,
       agent: c.agent ?? undefined,
       topicContext: client.getTopicName?.(chatId),
@@ -731,7 +738,7 @@ async function main(): Promise<void> {
       enableConfigDiscovery: globalCfg.enableCliConfigDiscovery !== false,
       customAgents: (() => {
         const discovered = discoverAgents(cwd);
-        const configAgents = (globalCfg.customAgents ?? []) as Array<{ name: string }>;
+        const configAgents = globalCfg.customAgents ?? [];
         const configNames = new Set(configAgents.map((a) => a.name));
         const merged = [...configAgents, ...discovered.filter((a) => !configNames.has(a.name))];
         if (discovered.length)
@@ -1193,25 +1200,20 @@ async function main(): Promise<void> {
       const lineIndex = toolLines.push(statusSummary.statusLine) - 1;
       if (t.toolCallId) toolLineIndexByCallId.set(t.toolCallId, lineIndex);
     };
-    const toolOutputBuffers = new Map<string, string[]>();
-    const MAX_PARTIAL_LINES = 3;
+    const toolOutputBuffers = new Map<string, string>();
     const onToolOutput = (t: { turnId?: string | null; toolCallId?: string; toolName: string; content: unknown }) => {
       if (!ownsTurn(t.turnId)) return;
       if (!showTools) return;
       const text = typeof t.content === 'string' ? t.content : JSON.stringify(t.content ?? '');
-      if (!text.trim()) return;
+      if (!text) return;
       const key = t.toolCallId ?? t.toolName;
-      const lines = toolOutputBuffers.get(key) ?? [];
-      for (const line of text.split('\n')) {
-        if (line.trim()) lines.push(line);
-      }
-      const tail = lines.slice(-MAX_PARTIAL_LINES);
+      const tail = appendShellOutput(toolOutputBuffers.get(key) ?? '', text);
       toolOutputBuffers.set(key, tail);
       const lineIndex = t.toolCallId ? toolLineIndexByCallId.get(t.toolCallId) : undefined;
       const targetIndex = lineIndex ?? (toolLines.length ? toolLines.length - 1 : -1);
       if (targetIndex >= 0) {
         const baseLine = toolLines[targetIndex].split('\n')[0];
-        toolLines[targetIndex] = baseLine + '\n```\n' + tail.join('\n') + '\n```';
+        toolLines[targetIndex] = baseLine + '\n```\n' + tail.trimEnd() + '\n```';
         void updateProgress();
       }
     };
@@ -1360,9 +1362,14 @@ async function main(): Promise<void> {
         },
       });
     } catch (sendErr) {
-      log.error('[prompt:error]', sendErr);
       cleanup();
       if (typingInterval) clearInterval(typingInterval);
+      if (sendErr instanceof TurnAbortedError) {
+        logPromptTimeline('aborted');
+        if (streamMsgId) await client.deleteMessage?.(chatId, streamMsgId);
+        return;
+      }
+      log.error('[prompt:error]', sendErr);
       const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
       const isTimeout = errMsg.toLowerCase().includes('timeout');
       const hadNoCopilotEvents = firstDeltaAt === null && firstStreamPhase === null;

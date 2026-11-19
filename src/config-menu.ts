@@ -3,7 +3,7 @@ import type { Client, Button } from './client.js';
 import type { ChatConfig, ContextTier, PermKind } from './config-store.js';
 import type { ConfigStore } from './config-store.js';
 import type { Session } from './session.js';
-import type { ModelInfo } from '@github/copilot-sdk';
+import type { Model } from '@microsoft/copilot-sdk';
 import { PERM_KIND_LABELS } from './constants.js';
 import { log } from './log.js';
 import type { SessionStore } from './store.js';
@@ -17,7 +17,7 @@ export interface ConfigMenuDeps {
   configStore: ConfigStore;
   sessions: Map<string, Session>;
   sessionStore: SessionStore;
-  listModels: () => Promise<ModelInfo[]>;
+  listModels: () => Promise<Model[]>;
   getSession: (chatId: string) => Promise<Session>;
   workDir: (id: string) => string;
   bin: string;
@@ -119,7 +119,7 @@ export async function sendReasoningMenu(chatId: string, editId: number, deps: Co
   const { client, configStore } = deps;
   const c = configStore.getGlobal();
 
-  let models: ModelInfo[] = [];
+  let models: Model[] = [];
   let loadFailed = false;
   try {
     models = await deps.listModels();
@@ -253,7 +253,7 @@ export async function sendModelPicker(chatId: string, editId: number, deps: Conf
   const { client, configStore } = deps;
   const c = configStore.getGlobal();
 
-  let models: ModelInfo[] = [];
+  let models: Model[] = [];
   try {
     models = await deps.listModels();
   } catch (e) {
@@ -454,7 +454,7 @@ export async function handleConfigCallback(
 
   if (data.startsWith('model:')) {
     const sel = data.slice(6);
-    let models: ModelInfo[] = [];
+    let models: Model[] = [];
     try {
       models = await deps.listModels();
     } catch (e) {

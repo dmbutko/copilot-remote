@@ -5,23 +5,26 @@ import {
   RuntimeConnection,
   approveAll,
   type SessionEvent,
-  type ModelInfo,
+  type SessionInferenceOptions,
+  type Model,
   type ContextTier,
   type PermissionRequest,
   type PermissionRequestResult,
-  type SessionConfig,
+  type CreateSessionOptions,
+  type CustomAgentConfig,
   type CopilotClientOptions,
   type MessageOptions,
-} from '@github/copilot-sdk';
+} from '@microsoft/copilot-sdk';
 
 /** SDK-compatible file attachment */
-export type FileAttachment = NonNullable<MessageOptions['attachments']>[number];
+export type FileAttachment = Extract<NonNullable<MessageOptions['attachments']>[number], { type: 'file' }>;
 import { EventEmitter } from 'events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import { log } from './log.js';
 import type { RemoteProviderConfig } from './provider-config.js';
+import type { ModelLike } from './chat-model.js';
 import type { MCPServerConfig } from './mcp-config.js';
 import { createTelegramTools } from './tools.js';
 import { formatLogFields, summarizeSdkEvent } from './transport-log.js';
@@ -43,8 +46,7 @@ export class ModelUnavailableError extends Error {
   }
 }
 
-/** Reasoning effort levels supported by the SDK */
-type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export class TurnAbortedError extends Error {}
 
 /** User input request from the agent (ask_user tool) */
 interface UserInputRequest {
@@ -60,7 +62,7 @@ export interface SessionOptions {
   model?: string;
   autopilot?: boolean;
   agent?: string;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: SessionInferenceOptions['reasoningEffort'];
   contextTier?: ContextTier;
   topicContext?: string;
   githubToken?: string;
@@ -69,7 +71,7 @@ export interface SessionOptions {
   // Global config passthrough
   provider?: RemoteProviderConfig;
   mcpServers?: Record<string, MCPServerConfig>;
-  customAgents?: unknown[];
+  customAgents?: CustomAgentConfig[];
   skillDirectories?: string[];
   disabledSkills?: string[];
   systemInstructions?: string;
@@ -78,7 +80,7 @@ export interface SessionOptions {
   /** External command run per prompt; its stdout is prepended to the prompt via modifiedPrompt. See GlobalConfig.promptContextProvider. */
   promptContextProvider?: { command: string; timeoutMs?: number; maxBytes?: number };
   /**
-   * Passes through to `SessionConfig.enableConfigDiscovery`. When true, the CLI
+   * Passes through to `CreateSessionOptions.enableConfigDiscovery`. When true, the CLI
    * auto-injects `github-mcp-server` (with bearer-token Authorization header
    * already populated), exposes the `web_search` tool, and discovers MCP servers,
    * plugins, and disabled-skills/MCP settings from the standard CLI config
@@ -154,18 +156,23 @@ export class Session extends EventEmitter {
     githubToken?: string;
     provider?: RemoteProviderConfig;
   }): CopilotClientOptions {
-    // forUri is mutually exclusive with gitHubToken/useLoggedInUser (external server
-    // manages its own auth). Keep this branch first to avoid pairing them.
+    // An attached TCP runtime manages its own authentication.
     if (opts?.cliUrl) {
-      return { connection: RuntimeConnection.forUri(opts.cliUrl) };
+      const endpoint = opts.cliUrl.match(/^(?:http:\/\/)?(?:(?:\[([^\]]+)\]|([^:/?#@]*)):)?(\d+)\/?$/);
+      if (!endpoint) throw new Error('Invalid cliUrl: expected a plaintext host:port or port');
+      const port = Number(endpoint[3]);
+      if (port < 1 || port > 65535) throw new Error('Invalid cliUrl port');
+      return {
+        mode: 'coding-agent',
+        runtime: RuntimeConnection.forTcp(endpoint[1] || endpoint[2] || 'localhost', port),
+      };
     }
 
-    const clientOpts: CopilotClientOptions = {
-      connection: RuntimeConnection.forStdio(opts?.binary ? { path: opts.binary } : undefined),
-      ...(opts?.provider ? { useLoggedInUser: false } : {}),
+    return {
+      mode: 'coding-agent',
+      runtime: RuntimeConnection.forSpawnedStdio(opts?.binary ? { path: opts.binary } : undefined),
+      github: opts?.provider ? { useLoggedInUser: false } : opts?.githubToken ? { token: opts.githubToken } : undefined,
     };
-    if (opts?.githubToken && !opts.provider) clientOpts.gitHubToken = opts.githubToken;
-    return clientOpts;
   }
 
   private static getSharedClientSignature(opts?: {
@@ -241,7 +248,7 @@ export class Session extends EventEmitter {
     cliUrl?: string;
     githubToken?: string;
     provider?: RemoteProviderConfig;
-  }): Promise<ModelInfo[]> {
+  }): Promise<Model[]> {
     return Session.listModelsFresh(opts);
   }
 
@@ -256,10 +263,10 @@ export class Session extends EventEmitter {
     cliUrl?: string;
     githubToken?: string;
     provider?: RemoteProviderConfig;
-  }): Promise<ModelInfo[]> {
+  }): Promise<Model[]> {
     const client = await Session.getSharedClient(opts, false);
     const res = await client.rpc.models.list({});
-    return (res?.models ?? []) as unknown as ModelInfo[];
+    return res.models;
   }
 
   static async deletePersistedSession(
@@ -408,7 +415,7 @@ export class Session extends EventEmitter {
     return prior.then(operation).finally(() => release());
   }
 
-  private buildConfig(opts: SessionOptions): Partial<SessionConfig> {
+  private buildConfig(opts: SessionOptions): CreateSessionOptions {
     const systemLines = [
       'You are being accessed via a Telegram bot bridge called copilot-remote.',
       'The user is chatting with you from their phone. Keep responses concise but complete.',
@@ -437,181 +444,184 @@ export class Session extends EventEmitter {
     return {
       ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
       clientName: 'vscode',
-      streaming: true,
+      events: { streaming: true, includeSubAgentStreamingEvents: false },
       workingDirectory: this.cwd,
       systemMessage: {
         mode: 'append',
         content: systemLines.join('\n'),
       },
-      onPermissionRequest: this._autopilot ? approveAll : (req: PermissionRequest) => this.handlePermission(req),
-      onUserInputRequest: (req: UserInputRequest) => this.handleUserInput(req),
-      includeSubAgentStreamingEvents: false,
-      infiniteSessions:
-        opts.infiniteSessions === false
+      permissions: { onRequest: this._autopilot ? approveAll : (req) => this.handlePermission(req) },
+      interaction: { onUserInputRequest: (req) => this.handleUserInput(req) },
+      state: {
+        infiniteSessions: opts.infiniteSessions === false
           ? { enabled: false }
           : { enabled: true, backgroundCompactionThreshold: 0.8, bufferExhaustionThreshold: 0.95 },
-      tools: createTelegramTools({
-        sendNotification: async (text) => {
-          this.emit('notification', text);
-        },
-        sendFile: async (path, caption) => {
-          this.emit('file', { path, caption });
-        },
-        sendPhoto: async (path, caption) => {
-          this.emit('photo', { path, caption });
-        },
-        sendLocation: async (lat, lon, title) => {
-          this.emit('location', { lat, lon, title });
-        },
-        sendVoice: async (path, caption) => {
-          this.emit('voice', { path, caption });
-        },
-        pinMessage: async (messageId) => {
-          this.emit('pin', { messageId });
-        },
-        createTopic: async (name, iconColor) => {
-          return new Promise((resolve) => {
-            this.emit('create_topic', { name, iconColor, resolve });
-          });
-        },
-        react: async (messageId, emoji) => {
-          this.emit('react_to', { messageId, emoji });
-        },
-        sendContact: async (phone, firstName, lastName) => {
-          this.emit('contact', { phone, firstName, lastName });
-        },
-        sendPoll: async (question, options, isAnonymous, allowsMultiple) => {
-          return new Promise((resolve) => {
-            this.emit('poll', { question, options, isAnonymous, allowsMultiple, resolve });
-          });
-        },
-        // Resolution, validation and persistence all live in the bridge handler so
-        // the tool cannot report success before the change is actually durable.
-        setChatModel: async (args) => {
-          return new Promise((resolve) => {
-            this.emit('set_chat_model', { ...args, resolve });
-          });
-        },
-      }),
+      },
+      tools: {
+        availableTools: opts.availableTools,
+        excludedTools: opts.excludedTools,
+        definitions: createTelegramTools({
+          sendNotification: async (text) => {
+            this.emit('notification', text);
+          },
+          sendFile: async (path, caption) => {
+            this.emit('file', { path, caption });
+          },
+          sendPhoto: async (path, caption) => {
+            this.emit('photo', { path, caption });
+          },
+          sendLocation: async (lat, lon, title) => {
+            this.emit('location', { lat, lon, title });
+          },
+          sendVoice: async (path, caption) => {
+            this.emit('voice', { path, caption });
+          },
+          pinMessage: async (messageId) => {
+            this.emit('pin', { messageId });
+          },
+          createTopic: async (name, iconColor) => {
+            return new Promise((resolve) => {
+              this.emit('create_topic', { name, iconColor, resolve });
+            });
+          },
+          react: async (messageId, emoji) => {
+            this.emit('react_to', { messageId, emoji });
+          },
+          sendContact: async (phone, firstName, lastName) => {
+            this.emit('contact', { phone, firstName, lastName });
+          },
+          sendPoll: async (question, options, isAnonymous, allowsMultiple) => {
+            return new Promise((resolve) => {
+              this.emit('poll', { question, options, isAnonymous, allowsMultiple, resolve });
+            });
+          },
+          // Resolution, validation and persistence all live in the bridge handler so
+          // the tool cannot report success before the change is actually durable.
+          setChatModel: async (args) => {
+            return new Promise((resolve) => {
+              this.emit('set_chat_model', { ...args, resolve });
+            });
+          },
+        }),
+      },
       ...(opts.model ? { model: opts.model } : {}),
-      ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
-      ...(opts.contextTier ? { contextTier: opts.contextTier } : {}),
-      ...(opts.provider ? { provider: opts.provider } : {}),
-      ...(opts.mcpServers ? { mcpServers: opts.mcpServers } : {}),
-      ...(opts.customAgents ? { customAgents: opts.customAgents as SessionConfig['customAgents'] } : {}),
-      ...(opts.skillDirectories ? { skillDirectories: opts.skillDirectories } : {}),
-      ...(opts.disabledSkills ? { disabledSkills: opts.disabledSkills } : {}),
-      ...(opts.availableTools ? { availableTools: opts.availableTools } : {}),
-      ...(opts.excludedTools ? { excludedTools: opts.excludedTools } : {}),
-      // enableConfigDiscovery activates the CLI's built-in github-mcp injection AND
-      // discovery of MCP/plugin/disabled-* settings. NOTE: the CLI gate also requires
-      // `!r.gitHubToken` (session-level) and `!r.provider`. copilot-remote passes the
-      // GitHub token at CopilotClient level (not session level) — do NOT add
-      // `gitHubToken: ...` to this returned config or built-in github-mcp will silently
-      // stop loading. See plan.md for full context.
+      inference: {
+        reasoningEffort: opts.reasoningEffort,
+        contextTier: opts.contextTier,
+        defaultProvider: opts.provider ? 'bridge' : null,
+        ...(opts.provider ? { providers: [{ name: 'bridge', ...opts.provider }] } : {}),
+      },
+      // On resume omission preserves the old route, including a removed BYOK provider.
+      github: { capi: { enabled: !opts.provider } },
+      ...(opts.mcpServers ? { mcp: { servers: opts.mcpServers } } : {}),
+      ...(opts.customAgents ? { agents: { definitions: opts.customAgents } } : {}),
+      skills: { directories: opts.skillDirectories, disabledSkills: opts.disabledSkills },
+      // Keep bot authentication on the client so discovery can supply authenticated GitHub MCP.
       ...(opts.enableConfigDiscovery ? { enableConfigDiscovery: true } : {}),
       hooks: {
-        onSessionStart: async (_input: unknown, invocation: { sessionId: string }) => {
-          this.emit('hook:session_start');
-          // Inject runtime context as additional instructions
-          const preamble = [
-            'You are running via copilot-remote on Telegram.',
-            'Use your custom Telegram tools (send_file, send_photo, send_location, send_voice, pin_message, create_topic, react, send_contact, create_poll) when appropriate.',
-            `Session ID: ${invocation.sessionId}`,
-          ].join(' ');
-          // Scoped context provider (see GlobalConfig.promptContextProvider) —
-          // runs ONCE per session start/resume, not per prompt.
-          //
-          // WHY HERE AND NOT onUserPromptSubmitted: context returned from *this*
-          // hook is prepended by the CLI as a hidden request message that is NOT
-          // persisted as a normal `user.message`, so it is rebuilt on each connect
-          // and cannot pile up. The previous per-prompt path used modifiedPrompt,
-          // which DOES land in `user.message` — permanent conversation history —
-          // and appended a fresh full copy every time the provider's output
-          // changed. One 3.5-month session accumulated 16 copies (~276KB / ~69k
-          // tokens) of near-duplicate context, which measurably degrades recall of
-          // the *current* version (arxiv 2603.12271, 2307.03172).
-          //
-          // NOTE the inverse asymmetry that forced the old design: the host CLI
-          // silently DROPS additionalContext from onUserPromptSubmitted (verified
-          // through CLI 1.0.64) but honours it here — canary-verified on 1.0.81.
-          // Do not "simplify" this back to the prompt hook.
-          //
-          // Provider contract is versioned: argv is [sessionId, 'session-start-v1'].
-          // The extra arg tells the provider we get exactly one shot per connection
-          // so it must not self-suppress "unchanged" output. Older providers ignore
-          // it, so bridge and provider can deploy in either order and roll back
-          // safely.
-          //
-          // invocation.sessionId is the deterministic `telegram-<chatId>` id the
-          // provider maps to an actor (see SessionStore.deterministicSessionId).
-          // Fail-open: any error / timeout / non-zero exit / empty output ⇒ no
-          // extra context. Never block session start.
-          const provider = opts.promptContextProvider;
-          if (provider?.command) {
-            const startedAt = Date.now();
-            try {
-              const { stdout } = await execFileAsync(
-                provider.command,
-                [invocation.sessionId, 'session-start-v1'],
-                {
-                  timeout: provider.timeoutMs ?? 2000,
-                  maxBuffer: provider.maxBytes ?? 65536,
-                },
-              );
-              const ctx = stdout.trim();
-              // Positive telemetry: an empty-but-successful run is the silent
-              // failure mode (unmapped chat, self-suppressing provider), so log
-              // the outcome either way. Never log the context itself.
-              log.info(
-                '[promptContextProvider]',
-                `session=${invocation.sessionId}`,
-                `result=${ctx ? 'loaded' : 'empty'}`,
-                `bytes=${Buffer.byteLength(ctx)}`,
-                `ms=${Date.now() - startedAt}`,
-              );
-              if (ctx) return { additionalContext: `${preamble}\n\n${ctx}` };
-            } catch (e) {
-              log.warn(
-                '[promptContextProvider]',
-                `session=${invocation.sessionId}`,
-                'result=failed',
-                `ms=${Date.now() - startedAt}`,
-                (e as Error)?.message ?? e,
-              );
+        handlers: {
+          onSessionStart: async (_input: unknown, invocation: { sessionId: string }) => {
+            this.emit('hook:session_start');
+            // Inject runtime context as additional instructions
+            const preamble = [
+              'You are running via copilot-remote on Telegram.',
+              'Use your custom Telegram tools (send_file, send_photo, send_location, send_voice, pin_message, create_topic, react, send_contact, create_poll) when appropriate.',
+              `Session ID: ${invocation.sessionId}`,
+            ].join(' ');
+            // Scoped context provider (see GlobalConfig.promptContextProvider) —
+            // runs ONCE per session start/resume, not per prompt.
+            //
+            // WHY HERE AND NOT onUserPromptSubmitted: context returned from *this*
+            // hook is prepended by the CLI as a hidden request message that is NOT
+            // persisted as a normal `user.message`, so it is rebuilt on each connect
+            // and cannot pile up. The previous per-prompt path used modifiedPrompt,
+            // which DOES land in `user.message` — permanent conversation history —
+            // and appended a fresh full copy every time the provider's output
+            // changed. One 3.5-month session accumulated 16 copies (~276KB / ~69k
+            // tokens) of near-duplicate context, which measurably degrades recall of
+            // the *current* version (arxiv 2603.12271, 2307.03172).
+            //
+            // NOTE the inverse asymmetry that forced the old design: the host CLI
+            // silently DROPS additionalContext from onUserPromptSubmitted (verified
+            // through CLI 1.0.64) but honours it here — canary-verified on 1.0.81.
+            // Do not "simplify" this back to the prompt hook.
+            //
+            // Provider contract is versioned: argv is [sessionId, 'session-start-v1'].
+            // The extra arg tells the provider we get exactly one shot per connection
+            // so it must not self-suppress "unchanged" output. Older providers ignore
+            // it, so bridge and provider can deploy in either order and roll back
+            // safely.
+            //
+            // invocation.sessionId is the deterministic `telegram-<chatId>` id the
+            // provider maps to an actor (see SessionStore.deterministicSessionId).
+            // Fail-open: any error / timeout / non-zero exit / empty output ⇒ no
+            // extra context. Never block session start.
+            const provider = opts.promptContextProvider;
+            if (provider?.command) {
+              const startedAt = Date.now();
+              try {
+                const { stdout } = await execFileAsync(
+                  provider.command,
+                  [invocation.sessionId, 'session-start-v1'],
+                  {
+                    timeout: provider.timeoutMs ?? 2000,
+                    maxBuffer: provider.maxBytes ?? 65536,
+                  },
+                );
+                const ctx = stdout.trim();
+                // Positive telemetry: an empty-but-successful run is the silent
+                // failure mode (unmapped chat, self-suppressing provider), so log
+                // the outcome either way. Never log the context itself.
+                log.info(
+                  '[promptContextProvider]',
+                  `session=${invocation.sessionId}`,
+                  `result=${ctx ? 'loaded' : 'empty'}`,
+                  `bytes=${Buffer.byteLength(ctx)}`,
+                  `ms=${Date.now() - startedAt}`,
+                );
+                if (ctx) return { additionalContext: `${preamble}\n\n${ctx}` };
+              } catch (e) {
+                log.warn(
+                  '[promptContextProvider]',
+                  `session=${invocation.sessionId}`,
+                  'result=failed',
+                  `ms=${Date.now() - startedAt}`,
+                  (e as Error)?.message ?? e,
+                );
+              }
             }
-          }
-          return { additionalContext: preamble };
-        },
-        onSessionEnd: async () => {
-          this.emit('hook:session_end');
-        },
-        onPreToolUse: async (input: { toolName?: string; arguments?: unknown }) => {
-          this.emit('hook:pre_tool', { toolName: input.toolName, arguments: input.arguments });
-        },
-        onPostToolUse: async (input: { toolName?: string; result?: unknown }) => {
-          this.emit('hook:post_tool', { toolName: input.toolName, result: input.result });
-        },
-        onErrorOccurred: async (input: { errorContext?: string; recoverable?: boolean }) => {
-          // Deliberately no user-facing notification — see AGENTS.md. CLI 1.0.80
-          // discards this hook's return value (app.js:2416), so the retry below is
-          // inert; the real retry is CLI-native.
-          if (input.errorContext === 'model_call') {
-            return { errorHandling: 'retry' as const, retryCount: 3 };
-          }
-          // Skip recoverable tool errors
-          if (input.errorContext === 'tool_execution' && input.recoverable) {
-            return { errorHandling: 'skip' as const };
-          }
-          return undefined;
-        },
-        onUserPromptSubmitted: async (input: { prompt?: string }) => {
-          this.emit('hook:user_prompt', { prompt: input.prompt });
-          // Context injection moved to onSessionStart (see comment there): doing it
-          // per-prompt via modifiedPrompt wrote a fresh copy into `user.message`
-          // history every time the provider output changed, accumulating 16 copies
-          // in one long-lived session. Nothing to do here now.
-          return undefined;
+            return { additionalContext: preamble };
+          },
+          onSessionEnd: async () => {
+            this.emit('hook:session_end');
+          },
+          onPreToolUse: async (input: { toolName?: string; arguments?: unknown }) => {
+            this.emit('hook:pre_tool', { toolName: input.toolName, arguments: input.arguments });
+          },
+          onPostToolUse: async (input: { toolName?: string; result?: unknown }) => {
+            this.emit('hook:post_tool', { toolName: input.toolName, result: input.result });
+          },
+          onErrorOccurred: async (input: { errorContext?: string; recoverable?: boolean }) => {
+            // Deliberately no user-facing notification — see AGENTS.md. CLI 1.0.80
+            // discards this hook's return value (app.js:2416), so the retry below is
+            // inert; the real retry is CLI-native.
+            if (input.errorContext === 'model_call') {
+              return { errorHandling: 'retry' as const, retryCount: 3 };
+            }
+            // Skip recoverable tool errors
+            if (input.errorContext === 'tool_execution' && input.recoverable) {
+              return { errorHandling: 'skip' as const };
+            }
+            return undefined;
+          },
+          onUserPromptSubmitted: async (input: { prompt?: string }) => {
+            this.emit('hook:user_prompt', { prompt: input.prompt });
+            // Context injection moved to onSessionStart (see comment there): doing it
+            // per-prompt via modifiedPrompt wrote a fresh copy into `user.message`
+            // history every time the provider output changed, accumulating 16 copies
+            // in one long-lived session. Nothing to do here now.
+            return undefined;
+          },
         },
       },
     };
@@ -630,7 +640,7 @@ export class Session extends EventEmitter {
       provider: opts.provider,
     });
 
-    this.session = await this.client.createSession(this.buildConfig(opts) as SessionConfig);
+    this.session = await this.client.createSession(this.buildConfig(opts));
     this._alive = true;
     this.session.on((e: SessionEvent) => this.handleEvent(e));
   }
@@ -675,7 +685,8 @@ export class Session extends EventEmitter {
             {
               toolCallId: req.toolCallId,
               name: req.name,
-              arguments: req.arguments,
+              arguments: req.arguments && typeof req.arguments === 'object' && !Array.isArray(req.arguments)
+                ? req.arguments : undefined,
               type: req.type,
             },
           ];
@@ -729,12 +740,12 @@ export class Session extends EventEmitter {
           arguments: e.data.arguments as Record<string, string> | undefined,
         });
         break;
-      case 'tool.execution_partial_result':
+      case 'tool.shell_output':
         this.emit('tool_output', {
           turnId: this.activeTurnId,
           toolCallId: e.data.toolCallId,
           toolName: this.toolNameByCallId.get(e.data.toolCallId) ?? 'unknown',
-          content: e.data.partialOutput ?? '',
+          content: e.data.text,
         });
         break;
       case 'tool.execution_complete': {
@@ -794,7 +805,7 @@ export class Session extends EventEmitter {
           clearTimeout(timer);
           timer = null;
         }
-        resolve({ kind: approved ? 'approve-once' : 'reject' } as unknown as PermissionRequestResult);
+        resolve(approved ? { kind: 'approve-once' } : { kind: 'reject' });
       };
       // Register listener BEFORE emitting permission_request so that synchronous
       // auto-approve (which calls session.approve() → emit('permission_response'))
@@ -806,7 +817,7 @@ export class Session extends EventEmitter {
         timer = null;
         this.off('permission_response', handler);
         this.emit('permission_timeout');
-        resolve({ kind: 'user-not-available' } as unknown as PermissionRequestResult);
+        resolve({ kind: 'user-not-available' });
       }, 120_000);
     });
   }
@@ -978,7 +989,14 @@ export class Session extends EventEmitter {
           }),
         );
 
-        const result = await Promise.race([sdk.sendAndWait(sendOpts, this._turnTimeoutMs), errorPromise]);
+        const sdkResult = sdk.sendAndWait(sendOpts, this._turnTimeoutMs).catch((error: unknown) => {
+          // SDK v2 reports a confirmed aborted completion as a plain Error, not a broken session.
+          if (error instanceof Error && error.message === 'The requested run was aborted before completion.') {
+            throw new TurnAbortedError(error.message, { cause: error });
+          }
+          throw error;
+        });
+        const result = await Promise.race([sdkResult, errorPromise]);
         const resultContent =
           (result as { data?: { content?: string }; content?: string } | undefined)?.data?.content ??
           (result as { content?: string } | undefined)?.content ??
@@ -1205,10 +1223,22 @@ export class Session extends EventEmitter {
     });
     return { modelId: res?.modelId, deferred: res?.deferred };
   }
-  async listModels(): Promise<ModelInfo[]> {
+  async listModels(provider?: RemoteProviderConfig): Promise<ModelLike[]> {
+    if (provider) {
+      if (!this.session) throw new Error('Session not started');
+      const { list } = await this.session.rpc.model.list({ skipCache: true });
+      return list.flatMap((m) => {
+        if (!m || typeof m !== 'object' || Array.isArray(m) || typeof m.id !== 'string') return [];
+        return [{
+          id: m.id,
+          supportedReasoningEfforts: Array.isArray(m.supportedReasoningEfforts)
+            ? m.supportedReasoningEfforts.filter((e): e is string => typeof e === 'string') : undefined,
+        }];
+      });
+    }
     if (!this.client) return [];
     const res = await this.client.rpc.models.list({});
-    return res.models as ModelInfo[];
+    return res.models;
   }
   async setMode(mode: string) {
     await this.session!.rpc.mode.set({ mode: mode as 'interactive' | 'plan' | 'autopilot' });
@@ -1292,7 +1322,7 @@ export class Session extends EventEmitter {
       autopilot: this._autopilot,
       ...opts,
     });
-    this.session = await this.client!.createSession(config as SessionConfig);
+    this.session = await this.client!.createSession(config);
     this.session.on((e: SessionEvent) => this.handleEvent(e));
   }
 
@@ -1331,7 +1361,8 @@ export class Session extends EventEmitter {
       });
     }
 
-    this.session = await this.client.resumeSession(sessionId, this.buildConfig(opts) as SessionConfig);
+    const { sessionId: _id, ...resumeOptions } = this.buildConfig(opts);
+    this.session = await this.client.resumeSession(sessionId, resumeOptions);
 
     // Config is authoritative over the session's persisted model. A journal can
     // name a retired model id (e.g. claude-opus-4.7-1m-internal); the SDK does
@@ -1342,7 +1373,8 @@ export class Session extends EventEmitter {
         const current = await this.session.rpc.model.getCurrent();
         const effortChanged = opts.reasoningEffort ? current?.reasoningEffort !== opts.reasoningEffort : false;
         const tierChanged = opts.contextTier ? current?.contextTier !== opts.contextTier : false;
-        if (current?.modelId !== opts.model || effortChanged || tierChanged) {
+        const selected = opts.provider && !opts.model.startsWith('bridge/') ? `bridge/${opts.model}` : opts.model;
+        if (current?.modelId !== selected || effortChanged || tierChanged) {
           await this.session.setModel(opts.model, {
             ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
             ...(opts.contextTier ? { contextTier: opts.contextTier } : {}),

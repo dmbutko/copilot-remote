@@ -1,7 +1,7 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { CopilotClient, RuntimeConnection, type ModelInfo } from '@github/copilot-sdk';
-import { Session } from '../session.js';
+import { CopilotClient, RuntimeConnection, type Model } from '@microsoft/copilot-sdk';
+import { Session, TurnAbortedError } from '../session.js';
 import type { AssistantPlanEvent } from '../session.js';
 import { resolveModel, resolveReasoning } from '../chat-model.js';
 
@@ -33,7 +33,7 @@ function createGate() {
 }
 
 function createCatalogueClient() {
-  const state: { models: ModelInfo[]; error: Error | null; requests: number } = {
+  const state: { models: Model[]; error: Error | null; requests: number } = {
     models: [
       {
         id: 'existing-model',
@@ -48,7 +48,7 @@ function createCatalogueClient() {
     error: null,
     requests: 0,
   };
-  const client = new CopilotClient({ connection: RuntimeConnection.forUri('http://127.0.0.1:4141') });
+  const client = new CopilotClient({ mode: 'coding-agent', runtime: RuntimeConnection.forTcp('127.0.0.1', 4141) });
   Object.defineProperty(client, 'connection', {
     value: {
       async sendRequest(method: string, params: unknown) {
@@ -216,6 +216,19 @@ describe('model catalogue refresh', () => {
 });
 
 describe('Session', () => {
+  it('distinguishes a v2-aborted completion from a broken session and releases the next send', async () => {
+    const session = createTestSession();
+    const error = new Error('The requested run was aborted before completion.');
+    const sdk = createFakeSdkSession(async ({prompt}) => {
+      if (prompt === 'cancel') throw error;
+      if (prompt === 'fail') throw new Error('unrelated request aborted by network');
+      return { data: { content: 'next answer' } };
+    });
+    session.session = sdk;
+    await assert.rejects(session.send('cancel'), (e) => e instanceof TurnAbortedError && e.cause === error);
+    assert.equal((await session.send('next')).content, 'next answer');
+    await assert.rejects(session.send('fail'), (e) => e instanceof Error && !(e instanceof TurnAbortedError));
+  });
   it('reports root context updates and model changes without using subagent budgets', () => {
     const session = createTestSession();
     const events: unknown[] = [];
@@ -691,12 +704,12 @@ describe('Session', () => {
     });
 
     const config = session.buildConfig({ cwd: '/tmp/project', autopilot: false, messageMode: 'enqueue' }) as {
-      hooks?: {
+      hooks?: { handlers?: {
         onPreToolUse?: (input: { toolName?: string; arguments?: unknown }) => Promise<unknown>;
-      };
+      } };
     };
 
-    const result = await config.hooks?.onPreToolUse?.({ toolName: 'bash', arguments: { command: 'ls' } });
+    const result = await config.hooks?.handlers?.onPreToolUse?.({ toolName: 'bash', arguments: { command: 'ls' } });
 
     assert.equal(result, undefined);
     assert.deepEqual(seen, [{ toolName: 'bash', arguments: { command: 'ls' } }]);
@@ -742,7 +755,7 @@ describe('Session', () => {
     });
   });
 
-  it('maps tool.execution_partial_result events to tool_output with toolName from start event', () => {
+  it('maps tool.shell_output events to tool_output with toolName from start event', () => {
     const session = new Session() as any;
     let outputEvent: Record<string, unknown> | undefined;
 
@@ -756,8 +769,8 @@ describe('Session', () => {
     } as any);
 
     session.handleEvent({
-      type: 'tool.execution_partial_result',
-      data: { toolCallId: 'call-9', partialOutput: 'hello world' },
+      type: 'tool.shell_output',
+      data: { toolCallId: 'call-9', sequence: 0, text: 'hello world' },
     } as any);
 
     assert.deepEqual(outputEvent, {
@@ -914,7 +927,8 @@ describe('Session', () => {
     });
 
     assert.deepEqual(clientOpts, {
-      connection: { kind: 'uri', url: 'http://127.0.0.1:4141', connectionToken: undefined },
+      mode: 'coding-agent',
+      runtime: RuntimeConnection.forTcp('127.0.0.1', 4141),
     });
   });
 
@@ -929,9 +943,17 @@ describe('Session', () => {
       },
     });
 
+    it('adapts legacy port-only endpoints without passing bot credentials to an attached runtime', () => {
+      const options = Session['buildSharedClientOptions']({ cliUrl: '4141', githubToken: 'test-token' });
+      assert.deepEqual(options, { mode: 'coding-agent', runtime: RuntimeConnection.forTcp('localhost', 4141) });
+      assert.throws(() => Session['buildSharedClientOptions']({ cliUrl: 'https://proxy:4141' }), /plaintext/);
+      assert.throws(() => Session['buildSharedClientOptions']({ cliUrl: 'server:4141/path' }), /plaintext/);
+    });
+
     assert.deepEqual(clientOpts, {
-      connection: { kind: 'stdio', path: 'copilot', args: undefined, env: undefined },
-      useLoggedInUser: false,
+      mode: 'coding-agent',
+      runtime: RuntimeConnection.forSpawnedStdio({ path: 'copilot' }),
+      github: { useLoggedInUser: false },
     });
   });
 
@@ -951,7 +973,7 @@ describe('Session', () => {
       promptContextProvider: { command: '/bin/echo', timeoutMs: 5000 },
     });
 
-    const started = await config.hooks.onSessionStart({}, { sessionId: 'INJECTED-CONTEXT' });
+    const started = await config.hooks.handlers.onSessionStart({}, { sessionId: 'INJECTED-CONTEXT' });
     assert.ok(
       started.additionalContext.includes('INJECTED-CONTEXT'),
       'provider stdout must reach session-start additionalContext',
@@ -969,7 +991,7 @@ describe('Session', () => {
     );
 
     // The prompt hook must no longer touch the prompt at all.
-    const perPrompt = await config.hooks.onUserPromptSubmitted(
+    const perPrompt = await config.hooks.handlers.onUserPromptSubmitted(
       { prompt: '<sender>880903035</sender>\nSelling watch on fb' },
       { sessionId: 'INJECTED-CONTEXT' },
     );
@@ -986,7 +1008,7 @@ describe('Session', () => {
       promptContextProvider: { command: '/nonexistent-provider-xyz', timeoutMs: 500 },
     });
 
-    const started = await config.hooks.onSessionStart({}, { sessionId: 'telegram-1' });
+    const started = await config.hooks.handlers.onSessionStart({}, { sessionId: 'telegram-1' });
     assert.ok(
       started.additionalContext.startsWith('You are running via copilot-remote'),
       'preamble must still be returned when the provider throws',
@@ -1101,21 +1123,40 @@ describe('Session', () => {
       },
     });
 
-    assert.deepEqual(config.provider, {
+    assert.deepEqual(config.github.capi, { enabled: false });
+    assert.equal(config.inference.defaultProvider, 'bridge');
+    assert.deepEqual(config.inference.providers, [{
+      name: 'bridge',
       type: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       apiKey: 'sk-test',
       wireApi: 'responses',
-    });
+    }]);
+  });
+
+  it('explicitly restores account model routing when a saved BYOK session resumes without a provider', () => {
+    const config = new Session()['buildConfig']({ cwd: '/tmp/project', model: 'account-model' });
+    assert.equal(config.inference?.defaultProvider, null);
+    assert.deepEqual(config.github?.capi, { enabled: true });
+  });
+
+  it('uses the session-scoped provider catalogue, not the GitHub account catalogue, for BYOK', async () => {
+    const s = new Session();
+    Object.defineProperty(s, 'session', {value: {rpc: {model: {list: async (req: unknown) => {
+      assert.deepEqual(req, { skipCache: true });
+      return { list: [{ id: 'bridge/custom', supportedReasoningEfforts: ['low', 'high'] }] };
+    }}}}});
+    assert.deepEqual(await s.listModels({ baseUrl: 'http://localhost:1234' }),
+      [{ id: 'bridge/custom', supportedReasoningEfforts: ['low', 'high'] }]);
   });
 
   it('passes contextTier through to the SDK session config, including "default"', () => {
     const session = new Session() as any;
     session.cwd = '/tmp/project';
     // Explicit "default" must be sent (not omitted) so resume reverts a journaled long_context tier.
-    assert.equal(session.buildConfig({ cwd: '/tmp/project', contextTier: 'default' }).contextTier, 'default');
+    assert.equal(session.buildConfig({ cwd: '/tmp/project', contextTier: 'default' }).inference.contextTier, 'default');
     assert.equal(
-      session.buildConfig({ cwd: '/tmp/project', contextTier: 'long_context' }).contextTier,
+      session.buildConfig({ cwd: '/tmp/project', contextTier: 'long_context' }).inference.contextTier,
       'long_context',
     );
   });

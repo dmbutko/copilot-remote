@@ -1,6 +1,6 @@
 // Copilot Remote — Custom tools for Copilot SDK
 // These tools are registered with the session so Copilot can interact with Telegram.
-import { defineTool } from '@github/copilot-sdk';
+import { defineTool } from '@microsoft/copilot-sdk';
 
 export interface TelegramToolCallbacks {
   sendNotification: (text: string) => Promise<void>;

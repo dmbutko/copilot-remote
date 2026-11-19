@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import type { MCPServerConfig } from './mcp-config.js';
+import type { CustomAgentConfig } from '@microsoft/copilot-sdk';
 import { log } from './log.js';
 import { resolveProviderConfig, type RemoteProviderConfig } from './provider-config.js';
 import { atomicWriteSync } from './util/atomic-write.js';
@@ -71,7 +72,7 @@ export interface GlobalConfig {
   };
   debug?: boolean;
   mcpServers?: Record<string, MCPServerConfig>;
-  customAgents?: unknown[];
+  customAgents?: CustomAgentConfig[];
   skillDirectories?: string[];
   disabledSkills?: string[];
   systemInstructions?: string;

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendShellOutput,
   extractAssistantPlan,
   formatSubagentStatus,
   formatToolStatus,
@@ -8,6 +9,13 @@ import {
 } from '../status-summary.js';
 
 describe('status-summary', () => {
+  it('joins fragmented shell output and retains only the last three displayed lines', () => {
+    let tail = 'old\none\ntwo\n';
+    for (const chunk of ['ER', 'R', 'OR: disk', ' full', '\n']) tail = appendShellOutput(tail, chunk);
+    assert.equal(tail, 'one\ntwo\nERROR: disk full\n');
+    assert.equal(appendShellOutput(tail, 'next'), 'two\nERROR: disk full\nnext');
+    assert.equal(appendShellOutput('', 'x'.repeat(8000)).length, 3800);
+  });
   it('formats task tool status using the human description first', () => {
     assert.deepEqual(
       formatToolStatus('task', {

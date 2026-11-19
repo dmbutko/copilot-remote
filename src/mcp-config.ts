@@ -1,7 +1,7 @@
 // MCP server configuration — loading, merging, env expansion, persistence
 import * as fs from 'fs';
 import * as path from 'path';
-import type { MCPStdioServerConfig, MCPHTTPServerConfig, MCPServerConfig } from '@github/copilot-sdk';
+import type { MCPStdioServerConfig, MCPHTTPServerConfig, MCPServerConfig } from '@microsoft/copilot-sdk';
 import { log } from './log.js';
 
 export type { MCPStdioServerConfig, MCPHTTPServerConfig, MCPServerConfig };

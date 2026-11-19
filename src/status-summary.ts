@@ -22,6 +22,14 @@ export interface SubagentStatusSummary {
   statusLine: string;
 }
 
+/** v2 shell events are fragments, including standalone newlines, not complete lines. */
+export function appendShellOutput(previous: string, chunk: string): string {
+  const bounded = (previous + chunk.slice(-3800)).slice(-3800).replace(/^[\uDC00-\uDFFF]/, '');
+  const lines = bounded.split('\n');
+  const partial = lines.pop()!;
+  return [...lines.filter((line) => line.trim()).slice(partial.trim() ? -2 : -3), partial].join('\n');
+}
+
 function getString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
