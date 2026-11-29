@@ -221,6 +221,8 @@ COPILOT_REMOTE_CLI_URL=http://127.0.0.1:4141 npx copilot-remote
 - `enqueue` — queue it as the next normal prompt
 - `immediate` — inject it into the in-flight turn as a steering message
 
+Tool progress stays separate from the final reply. When one request produces distinct completed answers, such as a draft and a later correction, they appear in order with a divider.
+
 For a plain phone relay, `enqueue` is the sane default.
 
 ## Forum Topics (Multi-Session)

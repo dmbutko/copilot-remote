@@ -621,8 +621,8 @@ describe('Session', () => {
       sdk.sendAndWaitCalls.map((call) => call.prompt),
       ['first', 'second'],
     );
-    assert.equal(firstResult.content, 'first-delta');
-    assert.equal(secondResult.content, 'second-delta');
+    assert.equal(firstResult.content, 'first-final');
+    assert.equal(secondResult.content, 'second-final');
     assert.deepEqual(firstThinking, ['first-thinking']);
     assert.deepEqual(secondThinking, ['second-thinking']);
   });
@@ -639,6 +639,88 @@ describe('Session', () => {
 
     assert.equal(result.content, 'final:no delta path');
     assert.equal(sdk.sendAndWaitCalls[0]?.mode, 'enqueue');
+  });
+
+  for (const correction of [false, true]) {
+    it(`preserves ${correction ? 'a draft and a later correction' : 'answers to two questions'} in one delivery`, async () => {
+      const session = createTestSession();
+      const first = {
+        type: 'assistant.message',
+        data: { messageId: 'a', content: 'First answer.', originatingMessageId: 'user-1', interactionId: 'i1' },
+      };
+      const second = {
+        type: 'assistant.message',
+        data: {
+          messageId: 'b', content: 'Follow-up.', originatingMessageId: correction ? 'steer' : 'user-1',
+          interactionId: correction ? 'i1' : 'i2',
+        },
+      };
+      const sdk = createFakeSdkSession(async () => {
+        sdk.emit({ type: 'assistant.turn_start', data: { turnId: '0', interactionId: 'i1' } });
+        sdk.emit(first);
+        sdk.emit({ type: 'assistant.message', agentId: 'child', data: { content: 'Child output.' } });
+        sdk.emit({ type: 'assistant.turn_start', data: { turnId: '0', interactionId: second.data.interactionId } });
+        sdk.emit(second);
+        sdk.emit(second);
+        return correction ? first : second;
+      });
+      sdk.on((event) => session.handleEvent(event));
+      session.session = sdk;
+      assert.equal((await session.send('request')).content, 'First answer.\n\n---\n\nFollow-up.');
+    });
+  }
+
+  it('does not deliver a previous interaction finishing while the new request starts', async () => {
+    const session = createTestSession();
+    const previous = {
+      type: 'assistant.message', data: { turnId: '0', interactionId: 'older', content: 'Previous synthesis.' },
+    };
+    const current = {
+      type: 'assistant.message', data: { turnId: '0', interactionId: 'current', content: 'Current answer.' },
+    };
+    const sdk = createFakeSdkSession(async () => {
+      sdk.emit(previous);
+      sdk.emit({ type: 'assistant.turn_start', data: { turnId: '0', interactionId: 'current' } });
+      sdk.emit(previous); // Turn numbers restart at 0 in the next interaction.
+      sdk.emit(current);
+      return current;
+    });
+    sdk.on((event) => session.handleEvent(event));
+    session.session = sdk;
+    session.handleEvent({ type: 'assistant.turn_start', data: { turnId: '0', interactionId: 'older' } });
+    assert.equal((await session.send('new request')).content, 'Current answer.');
+  });
+
+  it('does not present a tool preamble as an answer even if the SDK returns it', async () => {
+    const session = createTestSession();
+    const progress = { type: 'assistant.message', data: { content: 'Checking.', toolRequests: [{ name: 'search' }] } };
+    const sdk = createFakeSdkSession(async () => {
+      sdk.emit(progress);
+      return progress;
+    });
+    session.session = sdk;
+    assert.equal((await session.send('request')).content, '_(no response)_');
+  });
+
+  it('delivers the finished background synthesis, not the waiting message or trailing commentary', async () => {
+    const session = createTestSession();
+    const waiting = { type: 'assistant.message', data: { content: 'Waiting for the review.' } };
+    const sdk = createFakeSdkSession(async () => {
+      sdk.emit({ type: 'subagent.started', data: {} });
+      sdk.emit(waiting);
+      setImmediate(() => {
+        sdk.emit({ type: 'system.notification', data: { kind: { type: 'agent_completed' } } });
+        setImmediate(() => {
+          sdk.emit({ type: 'assistant.turn_start', data: { interactionId: 'review', turnId: '0' } });
+          sdk.emit({ type: 'assistant.message', data: { interactionId: 'review', content: 'Review complete.' } });
+          sdk.emit({ type: 'assistant.message', data: { interactionId: 'review', content: 'Checking.', phase: 'commentary' } });
+          sdk.emit({ type: 'session.idle', data: {} });
+        });
+      });
+      return waiting;
+    });
+    session.session = sdk;
+    assert.equal((await session.send('review')).content, 'Review complete.');
   });
 
   it('emits permission_request and resolves approval when approve() is called', async () => {
@@ -851,26 +933,32 @@ describe('Session', () => {
     });
   });
 
-  it('tracks all turns started during a single send on the active reservation', async () => {
+  it('tracks every turn for progress but delivers only the finished research answer', async () => {
     const session = createTestSession();
+    const messages = [
+      { content: 'Checking.', toolRequests: [{ name: 'search' }] },
+      { content: 'Found a listing.', phase: 'commentary' },
+      { content: 'Checking the time.', toolRequests: [{ name: 'fetch' }] },
+      { content: 'The event starts at four.' },
+    ];
     const sdk = createFakeSdkSession(async () => {
-      session.handleEvent({ type: 'assistant.turn_start', data: { turnId: 'turn-1' } } as any);
-      session.handleEvent({ type: 'assistant.message_delta', data: { deltaContent: 'hello ' } } as any);
-      session.handleEvent({ type: 'assistant.turn_end', data: { turnId: 'turn-1' } } as any);
-      session.handleEvent({ type: 'assistant.turn_start', data: { turnId: 'turn-2' } } as any);
-      session.handleEvent({ type: 'assistant.message_delta', data: { deltaContent: 'world' } } as any);
-      session.handleEvent({ type: 'assistant.turn_end', data: { turnId: 'turn-2' } } as any);
-      return { data: { content: 'hello world' } };
+      for (const [index, data] of messages.entries()) {
+        const turnId = String(index);
+        sdk.emit({ type: 'assistant.turn_start', data: { turnId } });
+        sdk.emit({ type: 'assistant.message_delta', data: { messageId: turnId, deltaContent: data.content } });
+        sdk.emit({ type: 'assistant.message', data: { ...data, messageId: turnId, turnId } });
+        sdk.emit({ type: 'assistant.turn_end', data: { turnId } });
+      }
+      return { data: messages.at(-1) };
     });
+    sdk.on((event) => session.handleEvent(event));
     session.session = sdk;
-    session.messageMode = 'enqueue';
-
     const reservation = session.reserveTurn();
     const result = await session.send('multi-turn', undefined, reservation);
 
-    assert.equal(result.content, 'hello world');
-    assert.deepEqual([...reservation.ownedTurnIds], ['turn-1', 'turn-2']);
-    assert.equal(reservation.currentTurnId, 'turn-2');
+    assert.equal(result.content, 'The event starts at four.');
+    assert.deepEqual([...reservation.ownedTurnIds], ['0', '1', '2', '3']);
+    assert.equal(reservation.currentTurnId, '3');
   });
 
   it('emits subagent start events with metadata', () => {

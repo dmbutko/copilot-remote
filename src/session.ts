@@ -4,6 +4,7 @@ import {
   CopilotSession as SDKSession,
   RuntimeConnection,
   approveAll,
+  type AssistantMessageEvent,
   type SessionEvent,
   type SessionInferenceOptions,
   type Model,
@@ -867,7 +868,6 @@ export class Session extends EventEmitter {
 
     return this.runInSendQueue(async () => {
       const turnStartedAtMs = Date.now();
-      let onDelta: ((event: SessionStreamEvent) => void) | null = null;
       let errorHandler: ((msg: string) => void) | null = null;
       let rawUnsub: (() => void) | null = null;
 
@@ -887,12 +887,15 @@ export class Session extends EventEmitter {
             if (!askUserMsgId) askUserMsgId = ev.id;
           });
         }
-        let text = '';
-        onDelta = (event: SessionStreamEvent) => {
-          if (!event.turnId || !reservation.ownedTurnIds.has(event.turnId)) return;
-          text += event.text;
+        // A steer can produce a second finished answer, even when sendAndWait returns the first.
+        const answers = new Set<string>();
+        const ownedInteractions = new Set<string>();
+        const finishedText = (message?: AssistantMessageEvent): string => {
+          if (!message || message.agentId || message.data.toolRequests?.length || message.data.phase === 'commentary') {
+            return '';
+          }
+          return message.data.content.trim();
         };
-        this.on('delta_event', onDelta);
 
         // Background-agent follow-up capture. Since CLI 1.0.60 the runtime returns
         // control at the first `session.idle` when a background agent is launched,
@@ -932,6 +935,7 @@ export class Session extends EventEmitter {
               break;
             case 'assistant.turn_start':
               if (!ev.agentId) {
+                if (ev.data.interactionId) ownedInteractions.add(ev.data.interactionId);
                 bg.turnStarts += 1;
                 // A newly started root turn is live again; don't let a previous turn's
                 // abort suppress this one's synthesis.
@@ -948,13 +952,21 @@ export class Session extends EventEmitter {
                 wakeBg();
               }
               break;
-            case 'assistant.message':
-              // While capturing a follow-up, keep the latest non-empty message from
-              // that interaction (filtered by interactionId) as the synthesis to deliver.
-              if (!ev.agentId && bg.capturing && ev.data.content && (!bg.followupId || ev.data.interactionId === bg.followupId)) {
-                bg.followupContent = ev.data.content;
+            case 'assistant.message': {
+              const answer = finishedText(ev);
+              if (!answer) break;
+              if (bg.capturing) {
+                if (!bg.followupId || ev.data.interactionId === bg.followupId) bg.followupContent = answer;
+                break;
               }
+              // An older turn can finish after this listener attaches. Turn numbers repeat across interactions.
+              const turnId = ev.data.turnId ?? this.activeTurnId;
+              const owned = ev.data.interactionId && ownedInteractions.size
+                ? ownedInteractions.has(ev.data.interactionId)
+                : turnId !== null && reservation.ownedTurnIds.has(turnId);
+              if (owned) answers.add(answer);
               break;
+            }
             case 'session.idle':
               // Only the root agent's idle matters; sub-agent idles carry an agentId.
               if (!ev.agentId) {
@@ -997,40 +1009,24 @@ export class Session extends EventEmitter {
           throw error;
         });
         const result = await Promise.race([sdkResult, errorPromise]);
-        const resultContent =
-          (result as { data?: { content?: string }; content?: string } | undefined)?.data?.content ??
-          (result as { content?: string } | undefined)?.content ??
-          '';
         log.verbose(
           '[SDK sendAndWait:done]',
-          ...formatLogFields({ sessionId: this.sessionId, resultChars: resultContent.length || undefined }),
+          ...formatLogFields({ sessionId: this.sessionId, resultChars: result?.data.content.length || undefined }),
         );
         log.debug('sendAndWait result:', JSON.stringify(result));
 
-        const resultObj = result as unknown as Record<string, unknown>;
-        const resultData = (resultObj?.data as Record<string, unknown>) ?? {};
-
-        let content =
-          text.trim() ||
-          (typeof resultData?.content === 'string' ? resultData.content : '') ||
-          (typeof resultObj?.content === 'string' ? resultObj.content : '') ||
-          (typeof result === 'string' ? result : '') ||
-          '_(no response)_';
+        const resultText = finishedText(result);
+        if (resultText) answers.add(resultText);
+        let content = [...answers].join('\n\n---\n\n') || '_(no response)_';
 
         // If a background agent ran this turn, the real answer may be produced in a
-        // post-idle follow-up interaction. Wait for and prefer that synthesis; if none
-        // is captured, prefer the SDK's final result over a bare "hang tight" placeholder.
+        // post-idle follow-up interaction. Prefer that synthesis over a waiting message.
         // Skip when the turn was aborted: the follow-up interactions it waits for will
         // never start, so it would hold the send queue for up to turnTimeoutMs and delay
         // the user's next message.
         if (bg.sawActivity && !bg.aborted) {
           const followup = await this.captureBackgroundFollowups(bg, turnStartedAtMs);
-          if (followup) {
-            content = followup;
-          } else {
-            const sdkContent = typeof resultData?.content === 'string' ? resultData.content.trim() : '';
-            if (sdkContent.length > content.trim().length) content = sdkContent;
-          }
+          if (followup) content = followup;
         }
 
         return { content };
@@ -1040,7 +1036,6 @@ export class Session extends EventEmitter {
         }
         throw error;
       } finally {
-        if (onDelta) this.off('delta_event', onDelta);
         if (errorHandler) this.off('error', errorHandler);
         if (rawUnsub) rawUnsub();
         // /ask: drop the ask turn (user msg + assistant reply + tool events) from session history
