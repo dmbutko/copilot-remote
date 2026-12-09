@@ -22,6 +22,34 @@ export interface SubagentStatusSummary {
   statusLine: string;
 }
 
+/** Only called for a parent's own background run. Keep unrecognised prose verbatim. */
+export function backgroundAnswerText(text: string, beforeFirstResult: boolean): string {
+  const marker = /^Agent status:[^\n]*\n*/i.exec(text);
+  let rest = text.slice(marker?.[0].length ?? 0).trim();
+  let outlineHeader = !!marker;
+  const lead = /^(?:(?:the (?:first|second|last)|one|two|both|\d+) )?(?:(?:research|background) )?agents? (?:is|are) (?:back|done|(?:still )?(?:running|working))(?=[.!:,;])/i.exec(rest);
+  if (lead) {
+    // Only strip a second clause about another *agent*, not e.g. "the migration is still running".
+    const suffix = rest.slice(lead[0].length).replace(/^[;,] (?:the other|the (?:[\w/-]+ ){1,4}(?:agent|one)) is (?:still )?(?:running|working)(?=[.!:])/i, '');
+    if (/^[.!:](?:\s|$)/.test(suffix)) {
+      outlineHeader ||= suffix.startsWith(':');
+      rest = suffix.slice(1).trimStart();
+    }
+  }
+  const body = rest.replace(/(?:^|\n\s*\n)I['’]ll (?:report back|follow up) (?:once|when) (?:both are done|(?:[\w/-]+ ){0,8}(?:research lands|agents? (?:finishes|finish|returns|return)))[.!]?$/i, '').trim();
+  if (/^(?:I['’]m )?waiting for (?:the (?:review|agents?)|both agents)(?: to (?:finish|return))?[.!…]?$/i.test(body)) return '';
+  // Only discard a launch outline if *every* numbered item describes assigned work.
+  if (beforeFirstResult && outlineHeader && (marker || body !== rest.trim())) {
+    const outline = body.split(/\n+/).every(line => {
+      const task = /^\d+[.)] \*\*[^*\n]+[?:]\*\* (.+)$/.exec(line.trim())?.[1];
+      return task && (/^(?:check (?:the|whether|if)|research (?:availability|options)|compare the|find out|how|whether|which)\b/i.test(task) ||
+        /^[^.!?]+, with (?:specs|sources|links)\b[^.!?]+as the baseline\.?$/i.test(task));
+    });
+    if (outline) return '';
+  }
+  return body;
+}
+
 /** v2 shell events are fragments, including standalone newlines, not complete lines. */
 export function appendShellOutput(previous: string, chunk: string): string {
   const bounded = (previous + chunk.slice(-3800)).slice(-3800).replace(/^[\uDC00-\uDFFF]/, '');

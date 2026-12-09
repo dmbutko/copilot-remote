@@ -28,6 +28,7 @@ import type { RemoteProviderConfig } from './provider-config.js';
 import type { ModelLike } from './chat-model.js';
 import type { MCPServerConfig } from './mcp-config.js';
 import { createTelegramTools } from './tools.js';
+import { backgroundAnswerText } from './status-summary.js';
 import { formatLogFields, summarizeSdkEvent } from './transport-log.js';
 
 /**
@@ -142,6 +143,13 @@ interface PendingTurnReservation {
   reservation: SessionTurnReservation;
   resolve: (turnId: string) => void;
   reject: (error: Error) => void;
+}
+
+interface BackgroundFollowup {
+  turnId?: string;
+  interactionId?: string;
+  content: string;
+  done: boolean;
 }
 
 export class Session extends EventEmitter {
@@ -428,6 +436,7 @@ export class Session extends EventEmitter {
       'You have custom Telegram tools: send_notification, send_file, send_photo, send_location, send_voice, pin_message, create_topic, react, send_contact, create_poll.',
       'Use these tools when the user asks to send files, photos, locations, or when you want to push rich content back to the chat.',
       'Never claim you already delivered something the user says they did not receive. If a background agent result was delayed or dropped, say so plainly and deliver it now.',
+      'Telegram shows background agent activity separately. Do not narrate launches, waits or returns in answers. If a status note is needed, put it on its own first line prefixed "Agent status:". Keep findings, sources and failures outside that line; cover all requested results in the final answer.',
       ...(opts.topicContext
         ? [`This conversation is in a Telegram forum topic: "${opts.topicContext}". Stay focused on this subject.`]
         : []),
@@ -858,7 +867,7 @@ export class Session extends EventEmitter {
     prompt: string,
     attachments?: FileAttachment[],
     reservation = this.reserveTurn(),
-    opts?: { askMode?: boolean; onStart?: () => Promise<void> },
+    opts?: { askMode?: boolean; onStart?: () => Promise<void>; onAgentProgress?: (running: number) => void },
   ): Promise<CopilotMessage> {
     const sdk = this.session;
     if (!this._alive || !sdk) {
@@ -890,11 +899,40 @@ export class Session extends EventEmitter {
         // A steer can produce a second finished answer, even when sendAndWait returns the first.
         const answers = new Set<string>();
         const ownedInteractions = new Set<string>();
+        const taskCalls = new Set<string>();
+        const runningAgents = new Set<string>();
+        const agentCalls = new Map<string, string>();
+        const rendered = new Map<string, string>();
+        let agentReturned = false;
+        // A bare status can answer a user interruption, but never append it to a later substantive answer.
+        let steerStatus: string | undefined;
+        let sawUser = false;
+        const setWorking = (call: string | undefined, working: boolean) => {
+          if (!call || runningAgents.has(call) === working) return;
+          if (working) runningAgents.add(call);
+          else {
+            runningAgents.delete(call);
+            agentReturned = true;
+          }
+          opts?.onAgentProgress?.(runningAgents.size);
+        };
         const finishedText = (message?: AssistantMessageEvent): string => {
           if (!message || message.agentId || message.data.toolRequests?.length || message.data.phase === 'commentary') {
             return '';
           }
-          return message.data.content.trim();
+          const text = message.data.content.trim();
+          const key = message.data.messageId;
+          const previous = rendered.get(key);
+          if (previous !== undefined) return previous;
+          const answer = runningAgents.size || agentReturned
+            ? backgroundAnswerText(text, !agentReturned)
+            : text;
+          if (steerStatus !== undefined) {
+            if (answer) steerStatus = undefined;
+            else if (text && !text.includes('\n')) steerStatus = text.replace(/^Agent status:\s*/i, '');
+          }
+          if (key) rendered.set(key, answer);
+          return answer;
         };
 
         // Background-agent follow-up capture. Since CLI 1.0.60 the runtime returns
@@ -907,14 +945,11 @@ export class Session extends EventEmitter {
         const bg = {
           sawActivity: false,
           aborted: false,
-          completions: 0,
-          idles: 0,
-          turnStarts: 0,
           capturing: false,
-          followupId: null as string | null,
-          followupContent: '',
+          followups: [] as BackgroundFollowup[],
           wake: null as (() => void) | null,
         };
+        let activeFollowup: BackgroundFollowup | undefined;
         const wakeBg = () => {
           const w = bg.wake;
           bg.wake = null;
@@ -923,24 +958,50 @@ export class Session extends EventEmitter {
         rawUnsub = sdk.on((ev: SessionEvent) => {
           switch (ev.type) {
             case 'subagent.started':
+              if (!ev.data.parentId && ev.data.executionMode === 'background' && taskCalls.delete(ev.data.toolCallId)) {
+                if (ev.agentId) agentCalls.set(ev.agentId, ev.data.toolCallId);
+                setWorking(ev.data.toolCallId, true);
+              }
+              bg.sawActivity = true;
+              break;
+            case 'subagent.completed':
+            case 'subagent.failed':
+              setWorking(ev.data.toolCallId, false);
+              break;
+            case 'user.message':
+              if (!ev.agentId && !ev.data?.isAutopilotContinuation && !ev.data?.source) {
+                const delivery = ev.data?.delivery;
+                if (delivery === 'steering' || (sawUser && delivery === 'queued')) steerStatus = '';
+                sawUser = true;
+              }
+              break;
             case 'session.background_tasks_changed':
               bg.sawActivity = true;
               break;
             case 'system.notification':
               if (!ev.agentId && (ev.data.kind.type === 'agent_completed' || ev.data.kind.type === 'agent_idle')) {
+                const call = agentCalls.get(ev.data.kind.agentId);
+                if (agentCalls.size && !call) break;
+                setWorking(call, false);
                 bg.sawActivity = true;
-                bg.completions += 1;
+                bg.followups.push({ content: '', done: false });
                 wakeBg();
               }
               break;
             case 'assistant.turn_start':
-              if (!ev.agentId) {
+              if (ev.agentId) {
+                setWorking(agentCalls.get(ev.agentId), true);
+              } else {
                 if (ev.data.interactionId) ownedInteractions.add(ev.data.interactionId);
-                bg.turnStarts += 1;
                 // A newly started root turn is live again; don't let a previous turn's
                 // abort suppress this one's synthesis.
                 bg.aborted = false;
-                if (bg.capturing && !bg.followupId) bg.followupId = ev.data.interactionId ?? null;
+                // Bind in event order, even when notification, turn and answer share one SDK dispatch.
+                if (!activeFollowup || activeFollowup.done) {
+                  activeFollowup = bg.followups.find(f => !f.done && f.turnId === undefined);
+                  if (activeFollowup) activeFollowup.interactionId = ev.data.interactionId;
+                }
+                if (activeFollowup && activeFollowup.interactionId === ev.data.interactionId) activeFollowup.turnId = ev.data.turnId;
                 wakeBg();
               }
               break;
@@ -953,24 +1014,33 @@ export class Session extends EventEmitter {
               }
               break;
             case 'assistant.message': {
-              const answer = finishedText(ev);
-              if (!answer) break;
-              if (bg.capturing) {
-                if (!bg.followupId || ev.data.interactionId === bg.followupId) bg.followupContent = answer;
-                break;
-              }
+              if (ev.agentId) break;
               // An older turn can finish after this listener attaches. Turn numbers repeat across interactions.
               const turnId = ev.data.turnId ?? this.activeTurnId;
               const owned = ev.data.interactionId && ownedInteractions.size
                 ? ownedInteractions.has(ev.data.interactionId)
                 : turnId !== null && reservation.ownedTurnIds.has(turnId);
-              if (owned) answers.add(answer);
+              const followup = activeFollowup && !activeFollowup.done && activeFollowup.turnId !== undefined &&
+                activeFollowup.interactionId === ev.data.interactionId &&
+                (turnId !== null ? activeFollowup.turnId === turnId : activeFollowup.interactionId !== undefined)
+                ? activeFollowup : undefined;
+              if (bg.capturing ? !followup : !owned) break;
+              for (const tool of ev.data.toolRequests ?? []) {
+                if (tool.name === 'task') taskCalls.add(tool.toolCallId);
+              }
+              const answer = finishedText(ev);
+              if (!answer) break;
+              if (followup) followup.content = answer;
+              if (!bg.capturing || runningAgents.size || agentReturned) answers.add(answer);
               break;
             }
             case 'session.idle':
               // Only the root agent's idle matters; sub-agent idles carry an agentId.
-              if (!ev.agentId) {
-                bg.idles += 1;
+              if (ev.agentId) {
+                setWorking(agentCalls.get(ev.agentId), false);
+              } else {
+                if (activeFollowup) activeFollowup.done = true;
+                activeFollowup = undefined;
                 if (ev.data?.aborted) bg.aborted = true;
                 wakeBg();
               }
@@ -1017,7 +1087,7 @@ export class Session extends EventEmitter {
 
         const resultText = finishedText(result);
         if (resultText) answers.add(resultText);
-        let content = [...answers].join('\n\n---\n\n') || '_(no response)_';
+        let sections = [...answers];
 
         // If a background agent ran this turn, the real answer may be produced in a
         // post-idle follow-up interaction. Prefer that synthesis over a waiting message.
@@ -1026,10 +1096,15 @@ export class Session extends EventEmitter {
         // the user's next message.
         if (bg.sawActivity && !bg.aborted) {
           const followup = await this.captureBackgroundFollowups(bg, turnStartedAtMs);
-          if (followup) content = followup;
+          if (runningAgents.size || agentReturned) sections = [...answers];
+          else if (followup) sections = [followup];
         }
+        if (steerStatus && !sections.includes(steerStatus)) sections.push(steerStatus);
 
-        return { content };
+        const empty = runningAgents.size && !bg.aborted
+          ? 'Background agents are still running; no answer yet.'
+          : '_(no response)_';
+        return { content: sections.join('\n\n---\n\n') || empty };
       } catch (error) {
         if (!reservation.currentTurnId) {
           this.cancelTurnReservation(reservation, error instanceof Error ? error.message : String(error));
@@ -1070,12 +1145,8 @@ export class Session extends EventEmitter {
   private async captureBackgroundFollowups(
     bg: {
       aborted: boolean;
-      completions: number;
-      idles: number;
-      turnStarts: number;
       capturing: boolean;
-      followupId: string | null;
-      followupContent: string;
+      followups: BackgroundFollowup[];
       wake: (() => void) | null;
     },
     turnStartedAtMs: number,
@@ -1112,26 +1183,21 @@ export class Session extends EventEmitter {
       });
 
     const results: string[] = [];
-    let completionsConsumed = 0;
-    let idlesConsumed = bg.idles;
-    let turnStartsConsumed = bg.turnStarts;
+    let index = 0;
+    while (bg.followups[index]?.done) index++; // Already delivered to the main collector before sendAndWait settled.
+    bg.capturing = true;
 
     // Loop while background agents keep completing; bounded by the notification grace
     // (gives up when no further completion arrives) and the overall turn cap.
     while (!bg.aborted && Date.now() - turnStartedAtMs < OVERALL_CAP_MS) {
-      const gotCompletion = await waitUntil(() => bg.completions > completionsConsumed, NOTIFICATION_GRACE_MS);
+      const gotCompletion = await waitUntil(() => index < bg.followups.length, NOTIFICATION_GRACE_MS);
       if (!gotCompletion) break;
-      completionsConsumed += 1;
-
-      bg.capturing = true;
-      bg.followupId = null;
-      bg.followupContent = '';
+      const followup = bg.followups[index++];
       // Only block on a synthesis if the model actually starts a follow-up interaction;
       // a completion with no follow-up turn must not stall the turn for the full timeout.
-      const started = await waitUntil(() => bg.turnStarts > turnStartsConsumed, FOLLOWUP_START_GRACE_MS);
+      const started = await waitUntil(() => followup.turnId !== undefined, FOLLOWUP_START_GRACE_MS);
       if (started) {
-        const synthesized = await waitUntil(() => bg.idles > idlesConsumed, SYNTHESIS_TIMEOUT_MS);
-        idlesConsumed = bg.idles;
+        const synthesized = await waitUntil(() => followup.done, SYNTHESIS_TIMEOUT_MS);
         if (!synthesized) {
           log.warn(
             '[followup] synthesis wait timed out',
@@ -1139,9 +1205,8 @@ export class Session extends EventEmitter {
           );
         }
       }
-      bg.capturing = false;
-      turnStartsConsumed = bg.turnStarts;
-      if (bg.followupContent.trim()) results.push(bg.followupContent.trim());
+      followup.done = true;
+      if (followup.content) results.push(followup.content);
     }
     return results.length ? results.join('\n\n---\n\n') : null;
   }

@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appendShellOutput,
+  backgroundAnswerText,
   extractAssistantPlan,
   formatSubagentStatus,
   formatToolStatus,
@@ -9,6 +10,29 @@ import {
 } from '../status-summary.js';
 
 describe('status-summary', () => {
+  it('keeps findings and errors following an explicitly marked agent status', () => {
+    const body = 'The second search failed.\n\n- [Source](https://example.test/a)\n- First finding.';
+    assert.equal(backgroundAnswerText(`Agent status: One task finished.\n\n${body}`, false), body);
+    for (const prefix of ['', 'Agent status: One result is in.\n\n']) {
+      assert.equal(backgroundAnswerText(`${prefix}${body}\n\nI'll follow up when the other agent returns.`, false), body);
+    }
+    assert.equal(backgroundAnswerText("Agent status: Both agents are running:\n\n1. **Fit:** Check the clamp.\n\nI'll report back once both are done.", true), '');
+    assert.equal(backgroundAnswerText(`${body}\n\nI'll follow up when the migration finishes.`, false), `${body}\n\nI'll follow up when the migration finishes.`);
+  });
+
+  it('does not discard a numbered list of findings as a launch outline', () => {
+    const findings = '1. **Cost:** The smaller option costs $200.\n2. **Fit:** The larger option needs an adapter.';
+    const text = `Two agents are running:\n\n${findings}\n\nI'll report back once both are done.`;
+    assert.equal(backgroundAnswerText(text, true), findings);
+    const ambiguous = 'The first agent is back with an unexpected finding: the adapter is missing.';
+    assert.equal(backgroundAnswerText(ambiguous, false), ambiguous);
+    const externalStatus = 'The first agent is back; the migration is still running.';
+    assert.equal(backgroundAnswerText(externalStatus, false), externalStatus);
+    const factual = '1. **Fit:** Research confirms only B fits.';
+    assert.equal(backgroundAnswerText(`Two agents are running:\n\n${factual}\n\nI'll report back once both are done.`, true), factual);
+    assert.equal(backgroundAnswerText('Waiting for the review.', true), '');
+  });
+
   it('joins fragmented shell output and retains only the last three displayed lines', () => {
     let tail = 'old\none\ntwo\n';
     for (const chunk of ['ER', 'R', 'OR: disk', ' full', '\n']) tail = appendShellOutput(tail, chunk);

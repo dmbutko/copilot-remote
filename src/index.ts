@@ -867,6 +867,7 @@ async function main(): Promise<void> {
     let intentText = '';
     const toolLines: string[] = [];
     let activeToolStatus = '';
+    let runningAgents = 0;
     const activeToolStatuses = new ToolStatusState();
     const activeToolCallIds = new Set<string>();
     let progressMaterializing = false;
@@ -896,6 +897,7 @@ async function main(): Promise<void> {
       const elapsed = elapsedS < 60 ? `${elapsedS}s` : `${Math.floor(elapsedS / 60)}m${elapsedS % 60}s`;
       const p: string[] = [];
       if (intentText) p.push('*' + intentText + '*');
+      if (showTools && runningAgents) p.push(`Background agents running: ${runningAgents}`);
       // Only while there's no tool activity to show: once tools run, they are
       // the better narrative and the bubble would otherwise get very tall.
       if (showThinking && !toolLines.length) {
@@ -1350,6 +1352,10 @@ async function main(): Promise<void> {
       markTimeline('send', `mode=${session.messageMode ?? 'enqueue'}`);
       res = await session.send(prompt, attachments, turnReservation, {
         ...opts,
+        onAgentProgress: (running) => {
+          runningAgents = running;
+          if (showTools) void updateProgress();
+        },
         onStart: async () => {
           // Queued requests own no heartbeat until their send actually starts.
           // Keep typing visible even when media buries the progress bubble.

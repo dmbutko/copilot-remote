@@ -222,6 +222,8 @@ COPILOT_REMOTE_CLI_URL=http://127.0.0.1:4141 npx copilot-remote
 - `immediate` — inject it into the in-flight turn as a steering message
 
 Tool progress stays separate from the final reply. When one request produces distinct completed answers, such as a draft and a later correction, they appear in order with a divider.
+With tool display enabled, the progress message shows how many background agents are running. Identifiable waiting notes are omitted from the answer; early findings, sources and corrections are kept.
+An idle worker stops counting until it resumes. Interrupting a search does not turn progress narration back on.
 
 For a plain phone relay, `enqueue` is the sane default.
 

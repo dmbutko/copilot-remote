@@ -702,6 +702,124 @@ describe('Session', () => {
     assert.equal((await session.send('request')).content, '_(no response)_');
   });
 
+  for (const late of [false, true]) {
+    it(`keeps early agent findings without status when the last agent finishes ${late ? 'after' : 'before'} SDK completion`, async () => {
+      const session = createTestSession();
+      const progress: number[] = [];
+      const message = (id: string, content: string) => ({
+        type: 'assistant.message', data: { messageId: id, interactionId: 'i', turnId: '0', content },
+      });
+      const first = '- **Shortlist:** [alloy option](https://example.test/a)\n- The carbon option has less drop.';
+      const partial = message('partial', `The first agent is back; the fit one is still running. Findings:\n\n${first}\n\nI'll follow up when the fit research lands.`);
+      const waiting = message('wait', [
+        'Two research agents are running:',
+        '1. **Options:** Research availability.\n2. **Which fits?** Check the clamp.',
+        "I'll report back once both are done.",
+      ].join('\n\n'));
+      const final = message('final', 'The second option fits the existing clamp.');
+      const sdk = createFakeSdkSession(async () => {
+        const turn = { type: 'assistant.turn_start', data: { turnId: '0', interactionId: 'i' } };
+        sdk.emit(turn);
+        sdk.emit({ type: 'assistant.message', data: { ...message('launch', '').data,
+          toolRequests: ['a', 'b'].map(toolCallId => ({ name: 'task', toolCallId })) } });
+        for (const id of ['a', 'b']) sdk.emit({ type: 'subagent.started', agentId: id, data: { toolCallId: id, executionMode: 'background' } });
+        sdk.emit({ type: 'subagent.started', agentId: 'nested', data: { toolCallId: 'n', executionMode: 'sync', parentId: 'a' } });
+        sdk.emit({ type: 'subagent.completed', agentId: 'nested', data: { toolCallId: 'n' } });
+        sdk.emit(waiting);
+        sdk.emit({ type: 'subagent.completed', agentId: 'a', data: { toolCallId: 'a' } });
+        sdk.emit(partial);
+        const startFollowup = () => {
+          if (late) sdk.emit({ type: 'assistant.message', data: {
+            ...message('stale', 'Unrelated earlier reply.').data, interactionId: 'old-interaction',
+          } });
+          sdk.emit(turn);
+        };
+        const finish = () => {
+          sdk.emit({ type: 'subagent.completed', agentId: 'b', data: { toolCallId: 'b' } });
+          sdk.emit(final);
+          sdk.emit({ type: 'session.idle', data: {} });
+        };
+        if (!late) {
+          startFollowup();
+          finish();
+          return waiting; // An older SDK return must not reintroduce the launch outline.
+        }
+        setImmediate(() => {
+          sdk.emit({ type: 'system.notification', data: { kind: { type: 'agent_idle', agentId: 'b' } } });
+          startFollowup(); // The SDK can dispatch both in one batch, before the waiter resumes.
+          setImmediate(finish);
+        });
+        return partial;
+      });
+      sdk.on(event => session.handleEvent(event));
+      session.session = sdk;
+      const result = await session.send('research', undefined, undefined, { onAgentProgress: (n: number) => progress.push(n) });
+      assert.deepEqual(progress, [1, 2, 1, 0]);
+      assert.equal(result.content, `Findings:\n\n${first}\n\n---\n\n${final.data.content}`);
+    });
+  }
+
+  it('does not suppress the answer to an explicit mid-run question about agent status', async () => {
+    const session = createTestSession();
+    const status = { type: 'assistant.message', data: { messageId: 'answer', turnId: '0', content: 'Both agents are running.' } };
+    const sdk = createFakeSdkSession(async () => {
+      sdk.emit({ type: 'assistant.turn_start', data: { turnId: '0' } });
+      sdk.emit({ type: 'assistant.message', data: { turnId: '0', content: '', toolRequests: [{ name: 'task', toolCallId: 'a' }] } });
+      sdk.emit({ type: 'user.message', data: { delivery: 'steering', content: 'Are the agents still running?' } });
+      sdk.emit({ type: 'subagent.started', agentId: 'a', data: { toolCallId: 'a', executionMode: 'background' } });
+      sdk.emit(status);
+      return status;
+    });
+    sdk.on(event => session.handleEvent(event));
+    session.session = sdk;
+    assert.equal((await session.send('research')).content, status.data.content);
+  });
+
+  it('counts an owned worker once per active run, including idle-only results and resumption', async () => {
+    const session = createTestSession();
+    const counts: number[] = [];
+    const sdk = createFakeSdkSession(async () => {
+      sdk.emit({ type: 'assistant.turn_start', data: { turnId: '0' } });
+      sdk.emit({ type: 'assistant.message', data: { turnId: '0', content: '', toolRequests: [{ name: 'task', toolCallId: 'call' }] } });
+      sdk.emit({ type: 'subagent.started', agentId: 'worker', data: { toolCallId: 'call', executionMode: 'background' } });
+      const notice = { type: 'system.notification', data: { kind: { type: 'agent_idle', agentId: 'worker' } } };
+      sdk.emit(notice);
+      assert.deepEqual(counts, [1, 0]);
+      sdk.emit({ type: 'session.idle', agentId: 'worker', data: {} });
+      sdk.emit({ type: 'assistant.turn_start', agentId: 'worker', data: { turnId: '1' } });
+      sdk.emit({ type: 'session.idle', agentId: 'unknown', data: {} });
+      sdk.emit({ type: 'session.idle', agentId: 'worker', data: {} });
+      sdk.emit({ type: 'subagent.completed', agentId: 'worker', data: { toolCallId: 'call' } });
+      sdk.emit(notice);
+      return { data: { content: 'Result.' } };
+    });
+    sdk.on(event => session.handleEvent(event));
+    session.session = sdk;
+    session.captureBackgroundFollowups = async () => null;
+    assert.equal((await session.send('research', undefined, undefined, { onAgentProgress: (n: number) => counts.push(n) })).content, 'Result.');
+    assert.deepEqual(counts, [1, 0, 1, 0]);
+  });
+
+  it('keeps findings, not status or waiting promises, after an ordinary steering clarification', async () => {
+    const session = createTestSession();
+    const msg = (messageId: string, content: string) => ({ type: 'assistant.message', data: { messageId, turnId: '0', content } });
+    const sdk = createFakeSdkSession(async () => {
+      sdk.emit({ type: 'assistant.turn_start', data: { turnId: '0' } });
+      sdk.emit({ type: 'assistant.message', data: { turnId: '0', content: '', toolRequests: [{ name: 'task', toolCallId: 'a' }] } });
+      sdk.emit({ type: 'subagent.started', agentId: 'a', data: { toolCallId: 'a', executionMode: 'background' } });
+      sdk.emit({ type: 'user.message', data: { delivery: 'steering', content: 'Focus on price.' } });
+      sdk.emit(msg('waiting', 'Both agents are running.'));
+      sdk.emit(msg('partial', "Agent status: Working on it.\n\nFirst price: $12.\n\nI'll report back once both are done."));
+      sdk.emit({ type: 'subagent.completed', agentId: 'a', data: { toolCallId: 'a' } });
+      const final = msg('answer', 'Second price: $18.');
+      sdk.emit(final);
+      return final;
+    });
+    sdk.on(event => session.handleEvent(event));
+    session.session = sdk;
+    assert.equal((await session.send('research')).content, 'First price: $12.\n\n---\n\nSecond price: $18.');
+  });
+
   it('delivers the finished background synthesis, not the waiting message or trailing commentary', async () => {
     const session = createTestSession();
     const waiting = { type: 'assistant.message', data: { content: 'Waiting for the review.' } };
@@ -721,6 +839,26 @@ describe('Session', () => {
     });
     session.session = sdk;
     assert.equal((await session.send('review')).content, 'Review complete.');
+  });
+
+  it('keeps two post-settlement syntheses delivered in one SDK dispatch', async () => {
+    const session = createTestSession();
+    const sdk = createFakeSdkSession(async () => {
+      sdk.emit({ type: 'session.background_tasks_changed', data: {} });
+      setImmediate(() => {
+        for (const id of ['one', 'two']) {
+          sdk.emit({ type: 'system.notification', data: { kind: { type: 'agent_idle', agentId: id } } });
+          sdk.emit({ type: 'assistant.message', data: { messageId: `stale-${id}`, content: 'Old reply.', turnId: 'old' } });
+          sdk.emit({ type: 'assistant.turn_start', data: { turnId: id } });
+          sdk.emit({ type: 'assistant.message', data: { messageId: id, content: `Finding ${id}.`, turnId: id } });
+          sdk.emit({ type: 'session.idle', data: {} });
+        }
+      });
+      return { data: { content: 'Pending.' } };
+    });
+    sdk.on(event => session.handleEvent(event));
+    session.session = sdk;
+    assert.equal((await session.send('research')).content, 'Finding one.\n\n---\n\nFinding two.');
   });
 
   it('emits permission_request and resolves approval when approve() is called', async () => {
@@ -1160,12 +1298,8 @@ describe('Session', () => {
     const session = new Session() as any;
     const bg = {
       aborted: false,
-      completions: 1,
-      idles: 0,
-      turnStarts: 0,
       capturing: false,
-      followupId: null,
-      followupContent: '',
+      followups: [{ content: '', done: false }],
       wake: null as (() => void) | null,
     };
 
