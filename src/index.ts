@@ -1,17 +1,12 @@
 // Copilot Remote — Telegram ↔ Copilot SDK bridge
-import { ModelUnavailableError, Session, TurnAbortedError } from './session.js';
-import type {
-  FileAttachment,
-  SessionStreamEvent,
-  AssistantPlanEvent,
-  SubagentStartEvent,
-} from './session.js';
+import { EvictedSessionError, ModelUnavailableError, Session, TurnAbortedError } from './session.js';
+import type { FileAttachment, SessionStreamEvent, AssistantPlanEvent, SubagentStartEvent } from './session.js';
 import type { Client, MessageOptions, Button } from './client.js';
 import type { PermissionRequest } from '@microsoft/copilot-sdk';
 import { MockTelegramHarness } from './testing/mock-telegram-harness.js';
 import { TelegramClient } from './telegram.js';
 import { SessionStore } from './store.js';
-import { SessionRegistry } from './session-registry.js';
+import { SessionHistoryError, SessionRegistry } from './session-registry.js';
 import { ConfigStore, type ChatConfig, type PermKind } from './config-store.js';
 import { discoverAgents } from './agent-discovery.js';
 import { loadMcpServers, formatServerConfigDetails, getConfigPaths } from './mcp-config.js';
@@ -395,12 +390,6 @@ async function main(): Promise<void> {
 
   const workDir = (id: string) => workDirs.get(id) ?? config.workDir;
 
-  // SessionRegistry (owns sessions/workDirs lifecycle: getSession with race-lock,
-  // suspendSession, archiveSession, invalidate*) is instantiated after
-  // buildSessionOptions and registerSessionListeners are defined below.
-  // Thin delegates (suspendSession/archiveSession/getSession) are wired there too.
-
-  // Get or create session
   /**
    * Apply a per-chat model/effort/tier change requested via the `set_chat_model`
    * tool. Order matters: resolve → validate → apply to the live session → only
@@ -778,9 +767,26 @@ async function main(): Promise<void> {
   });
 
   const getSession = (chatId: string) => sessionRegistry.getSession(chatId);
-  const suspendSession = (chatId: string) => sessionRegistry.suspendSession(chatId);
-  const archiveSession = (chatId: string, explicitSessionId?: string) =>
-    sessionRegistry.archiveSession(chatId, explicitSessionId);
+  const pauseSession = (chatId: string) => sessionRegistry.pause(chatId);
+  const sessionMenuDeps = {
+    client,
+    sessions,
+    sessionStore,
+    getWorkDir: workDir,
+    attach: (chatId: string, id: string) => sessionRegistry.attach(chatId, id),
+  };
+  const reportHistoryError = async (chatId: string, msgId: number, ref: string, error: unknown) => {
+    log.error('[session:history-error]', `req=${ref}`, `chat=${chatId}`, error);
+    const detail =
+      error instanceof SessionHistoryError && error.cause instanceof ModelUnavailableError
+        ? ` The configured model "${error.cause.model}" could not be applied.`
+        : '';
+    await client.sendMessage(
+      chatId,
+      `❌ Couldn't safely open this conversation.${detail} Your message was not sent to a new session. Reference: ${ref}`,
+      { replyTo: msgId },
+    );
+  };
 
   // ── Config menu dependencies (shared with config-menu module) ──
   const configMenuDeps: ConfigMenuDeps = {
@@ -798,7 +804,7 @@ async function main(): Promise<void> {
     getSession,
     workDir: (id: string) => workDir(id),
     bin,
-    suspendSession,
+    suspendSession: pauseSession,
   };
 
   // ── Prompt handler (streaming + reactions) ──
@@ -810,6 +816,8 @@ async function main(): Promise<void> {
     attempt = 1,
     promptTraceId = createPromptTraceId(msgId),
     opts?: { askMode?: boolean },
+    recovered?: Session,
+    bindingVersion = sessionRegistry.bindingVersion(chatId),
   ): Promise<void> {
     log.info(
       '[prompt:start]',
@@ -941,6 +949,13 @@ async function main(): Promise<void> {
       }
     };
 
+    const discardPlaceholder = async () => {
+      if (streamMsgId)
+        await client
+          .deleteMessage?.(chatId, streamMsgId)
+          .catch((cause) => log.warn('[prompt:placeholder-delete]', `req=${promptTraceId}`, cause));
+    };
+
     const updateProgress = async () => {
       if (!streamMsgId) {
         await sendPlaceholder();
@@ -955,20 +970,29 @@ async function main(): Promise<void> {
       const editFn = tc.editMessageRaw
         ? tc.editMessageRaw.call(client, cid, streamMsgId, text)
         : client.editMessage(chatId, streamMsgId, text);
-      editFn
-        .then(() => noteTelegramCall(tgStart))
-        .catch((e) => log.debug('Progress edit failed:', e));
+      editFn.then(() => noteTelegramCall(tgStart)).catch((e) => log.debug('Progress edit failed:', e));
     };
 
     let session: Session;
     try {
+      if (
+        recovered &&
+        (!recovered.alive ||
+          sessions.get(chatId) !== recovered ||
+          sessionRegistry.bindingVersion(chatId) !== bindingVersion)
+      ) {
+        throw new SessionHistoryError(
+          recovered.sessionId ?? chatId,
+          new Error('Recovered session changed before replay'),
+        );
+      }
       if (!sessions.get(chatId)?.alive) {
         await sendPlaceholder();
         // Cold start: a retired pin must be cleared here, before it can fail
         // inside session start where the error may not be classifiable.
         await clearRetiredPin(chatId);
       }
-      session = await getSession(chatId);
+      session = recovered ?? (await sessionRegistry.getSession(chatId, { bindingVersion }));
       sessionReadyAt = performance.now();
       markTimeline('session', `id=${session.sessionId ?? '-'}`, sessionReadyAt);
       log.info(
@@ -981,21 +1005,33 @@ async function main(): Promise<void> {
         `busy=${session.busy}`,
       );
     } catch (err: unknown) {
-      const msg = (err as Error)?.message ?? String(err);
+      const cause = err instanceof SessionHistoryError && err.sdkOperation ? err.cause : err;
+      const msg = cause instanceof Error ? cause.message : String(cause);
       const lower = msg.toLowerCase();
-      // If an unsupported per-model setting was requested, reset it and retry once.
-      const unsupportedReasoning = msg.includes('reasoning effort');
+      const unsupportedReasoning = lower.includes('reasoning effort');
       const unsupportedContextTier =
         lower.includes('long_context') || (lower.includes('context') && lower.includes('tier'));
+      const optionError = unsupportedReasoning || unsupportedContextTier;
+      const modelGone = cause instanceof ModelUnavailableError;
+      const hasPin = configStore.hasOverrides(chatId);
+      if (err instanceof SessionHistoryError && (!err.sdkOperation || !(optionError || (modelGone && hasPin)))) {
+        if (typingInterval) clearInterval(typingInterval);
+        await discardPlaceholder();
+        await reportHistoryError(chatId, msgId, promptTraceId, err);
+        return;
+      }
       // Recovery scope is decided by whether the CHAT has a pin, not by the
       // exception class. A per-chat failure must never write global config, and
       // the error class is not a reliable discriminator: ModelUnavailableError
       // embeds its cause's text (so it matches the heuristics below), and a bare
       // Error('unsupported reasoning effort') from createSession/resumeSession is
       // not wrapped at all. Keying off hasOverrides() is exact.
-      const hasPin = configStore.hasOverrides(chatId);
-      const optionError = unsupportedReasoning || unsupportedContextTier;
-      const modelGone = err instanceof ModelUnavailableError;
+      const reopen = () =>
+        sessionRegistry.getSession(chatId, {
+          bindingVersion,
+          id: err instanceof SessionHistoryError ? err.sessionId : undefined,
+          mustResume: err instanceof SessionHistoryError && err.sdkOperation === 'resume',
+        });
       if (hasPin && (optionError || modelGone)) {
         // Per-chat recovery: drop this chat's pin and retry on global. Chats
         // without a pin keep their previous behaviour exactly (below).
@@ -1009,7 +1045,7 @@ async function main(): Promise<void> {
             .catch(() => {});
         }
         try {
-          session = await getSession(chatId);
+          session = await reopen();
           sessionReadyAt = performance.now();
           markTimeline('session', `id=${session.sessionId ?? '-'};retry=${retryTag}`, sessionReadyAt);
           log.info(
@@ -1024,9 +1060,8 @@ async function main(): Promise<void> {
           );
         } catch (err2: unknown) {
           if (typingInterval) clearInterval(typingInterval);
-          await client.sendMessage(chatId, '❌ Session failed: ' + ((err2 as Error)?.message ?? String(err2)), {
-            replyTo: msgId,
-          });
+          await discardPlaceholder();
+          await reportHistoryError(chatId, msgId, promptTraceId, err2);
           return;
         }
       } else if (!hasPin && optionError) {
@@ -1048,14 +1083,13 @@ async function main(): Promise<void> {
           `error=${msg}`,
         );
         try {
-          session = await getSession(chatId);
+          session = await reopen();
           sessionReadyAt = performance.now();
           markTimeline('session', `id=${session.sessionId ?? '-'};retry=${retryTag}`, sessionReadyAt);
         } catch (err2: unknown) {
           if (typingInterval) clearInterval(typingInterval);
-          await client.sendMessage(chatId, '❌ Session failed: ' + ((err2 as Error)?.message ?? String(err2)), {
-            replyTo: msgId,
-          });
+          await discardPlaceholder();
+          await reportHistoryError(chatId, msgId, promptTraceId, err2);
           return;
         }
       } else {
@@ -1067,8 +1101,11 @@ async function main(): Promise<void> {
     // Keep relay semantics simple: queue by default, and only steer an in-flight turn
     // when the user explicitly opts into immediate mode. /ask must NOT steer — it needs
     // its own queued turn so we can capture the user.message id and truncate atomically.
-    if (!opts?.askMode && session.busy && c.messageMode === 'immediate') {
-      if (typingInterval) { clearInterval(typingInterval); typingInterval = null; }
+    if (!recovered && !opts?.askMode && session.busy && c.messageMode === 'immediate') {
+      if (typingInterval) {
+        clearInterval(typingInterval);
+        typingInterval = null;
+      }
       react('⚡');
       try {
         if (await session.sendImmediate(prompt, attachments)) {
@@ -1077,7 +1114,12 @@ async function main(): Promise<void> {
         }
       } catch (e) {
         react('❌');
-        log.debug('Immediate send failed:', e);
+        log.error('[prompt:steer-failed]', `req=${promptTraceId}`, e);
+        await client.sendMessage(
+          chatId,
+          `❌ Could not confirm delivery to the active conversation. I did not retry. Reference: ${promptTraceId}`,
+          { replyTo: msgId },
+        );
         return;
       }
     }
@@ -1379,40 +1421,28 @@ async function main(): Promise<void> {
       const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
       const isTimeout = errMsg.toLowerCase().includes('timeout');
       const hadNoCopilotEvents = firstDeltaAt === null && firstStreamPhase === null;
-      const shouldRetryFresh = isTimeout && hadNoCopilotEvents && attempt < 2;
-
-      if (shouldRetryFresh) {
-        // Delete orphaned placeholder from failed attempt
-        if (streamMsgId) {
-          await client.deleteMessage?.(chatId, streamMsgId).catch(() => {});
-        }
-        markTimeline('retry_fresh', 'no-sdk-events-before-timeout');
-        logPromptTimeline('retry_fresh');
-        log.warn(
-          '[prompt:retry-fresh]',
-          `req=${promptTraceId}`,
-          `attempt=${attempt}`,
-          `chat=${chatId}`,
-          `msg=${msgId}`,
-          `sessionId=${session.sessionId ?? '-'}`,
-          'reason=no-sdk-events-before-timeout',
-        );
+      if (sendErr instanceof EvictedSessionError && attempt === 1) {
         try {
-          session.kill();
-        } catch {
-          /* ignore */
+          const restored = await sessionRegistry.recoverEvicted(chatId, session, sendErr.sessionId);
+          await discardPlaceholder();
+          log.info('[prompt:retry-resume]', `req=${promptTraceId}`, `sessionId=${sendErr.sessionId}`);
+          return handlePrompt(
+            chatId,
+            msgId,
+            prompt,
+            attachments,
+            attempt + 1,
+            promptTraceId,
+            opts,
+            restored,
+            bindingVersion,
+          );
+        } catch (cause) {
+          react(LIFECYCLE_REACTIONS.error);
+          await discardPlaceholder();
+          await reportHistoryError(chatId, msgId, promptTraceId, cause);
+          return;
         }
-        sessions.delete(chatId);
-        suspendSession(chatId);
-        await Session.resetSharedClient(`timeout-no-events req=${promptTraceId} chat=${chatId}`);
-        log.info(
-          '[prompt:retrying]',
-          `req=${promptTraceId}`,
-          `attempt=${attempt + 1}`,
-          `chat=${chatId}`,
-          `msg=${msgId}`,
-        );
-        return handlePrompt(chatId, msgId, prompt, attachments, attempt + 1, promptTraceId, opts);
       }
 
       // Kill the broken session so it doesn't linger
@@ -1424,11 +1454,10 @@ async function main(): Promise<void> {
       // credits with nothing relaying it, holding `busy` true and swallowing every later
       // message as steering. That wedged the bot for 2h on 2026-08-21.
       const isPostDeltaTimeout = isTimeout && !hadNoCopilotEvents;
-      const isSessionNotFound = errMsg.includes('Session not found');
       let abortFailed = false;
       if (!isPostDeltaTimeout) {
         // Suspend: kill in-memory but preserve disk for resume on next message.
-        suspendSession(chatId);
+        sessionRegistry.suspendSession(chatId, session);
       } else {
         try {
           const stopped = await session.abort();
@@ -1439,29 +1468,8 @@ async function main(): Promise<void> {
           // it we'd be back in the zombie state this fix exists to prevent.
           abortFailed = true;
           log.warn('[prompt:timeout-abort-failed]', `req=${promptTraceId}`, String(e));
-          suspendSession(chatId);
+          sessionRegistry.suspendSession(chatId, session);
         }
-      }
-
-      // Auto-retry on "Session not found": the session was evicted from CLI memory
-      // but disk state is intact. Resume from disk and replay the user's message
-      // transparently instead of asking them to send it again.
-      if (isSessionNotFound && attempt < 2) {
-        // Delete orphaned placeholder from failed attempt
-        if (streamMsgId) {
-          await client.deleteMessage?.(chatId, streamMsgId).catch(() => {});
-        }
-        markTimeline('retry_resume', 'session-not-found');
-        logPromptTimeline('retry_resume');
-        log.info(
-          '[prompt:retry-resume]',
-          `req=${promptTraceId}`,
-          `attempt=${attempt + 1}`,
-          `chat=${chatId}`,
-          `msg=${msgId}`,
-          'reason=session-evicted-from-memory',
-        );
-        return handlePrompt(chatId, msgId, prompt, attachments, attempt + 1, promptTraceId, opts);
       }
 
       if (errMsg.toLowerCase().includes('timeout')) {
@@ -1500,10 +1508,8 @@ async function main(): Promise<void> {
             ? `⏱️ Turn exceeded ${timeoutMins} min. Stop could not be confirmed, so the session was disconnected — your history is preserved. Send another message to resume.`
             : `⏱️ Turn exceeded ${timeoutMins} min and was stopped. Your session and history are intact — send another message to continue.`
           : errMsg.includes('timeout')
-            ? '⏱️ Request timed out. Send a message to try again.'
-            : isSessionNotFound
-              ? '🔄 Session expired from memory — send another message to resume from disk.'
-              : '❌ `' + errMsg.slice(0, 200) + '`\nSend a message to start a new session.';
+            ? `⏱️ Request timed out. Delivery is uncertain; I did not replay it. Reference: ${promptTraceId}`
+            : `❌ The request failed. I did not start a new conversation. Reference: ${promptTraceId}`;
       await client.sendMessage(chatId, userMsg, { replyTo: msgId });
       return;
     }
@@ -1618,7 +1624,15 @@ async function main(): Promise<void> {
       }
     }
 
-    if (body.startsWith('/')) return handleCommand(body, key, messageId, envelope);
+    if (body.startsWith('/')) {
+      try {
+        await handleCommand(body, key, messageId, envelope);
+      } catch (error) {
+        if (!(error instanceof SessionHistoryError)) throw error;
+        await reportHistoryError(key, messageId, createPromptTraceId(messageId), error);
+      }
+      return;
+    }
 
     let prompt = body;
     if (replyText) prompt = 'Context (replying to):\n"""\n' + replyText + '\n"""\n\nMy message: ' + body;
@@ -1664,67 +1678,35 @@ async function main(): Promise<void> {
           break;
         }
 
-        const result = await attachSessionById(argStr, chatId, {
-          client,
-          sessions,
-          sessionStore,
-          getWorkDir: workDir,
-          rememberWorkDir: (targetChatId: string, cwd: string) => {
-            workDirs.set(targetChatId, cwd);
-            sessionStore.setWorkDir(targetChatId, cwd);
-            restartManager.addWorkDir(cwd);
-          },
-          createSession: () => new Session(),
-          buildResumeOptions: (targetChatId: string, cwd: string, sessionId: string) =>
-            buildSessionOptions(targetChatId, cwd, sessionId),
-          registerSessionListeners: (session, targetChatId) =>
-            registerSessionListeners(session as Session, targetChatId),
-        });
+        const result = await attachSessionById(argStr, chatId, sessionMenuDeps);
         await client.sendMessage(chatId, result.message, { replyTo: msgId });
         break;
       }
-      case '/start':
-      case '/new': {
-        if (args[0] && cmd === '/start') {
+      case '/start': {
+        if (args[0]) {
           const dir = args[0].replace(/^~/, process.env.HOME ?? '~');
+          await pauseSession(chatId);
           workDirs.set(chatId, dir);
           sessionStore.setWorkDir(chatId, dir);
         }
-        const old = sessions.get(chatId);
-        await archiveSession(chatId, old?.sessionId ?? undefined);
         await getSession(chatId);
-        await client.sendMessage(chatId, cmd === '/new' ? '🆕 New session.' : '✅ Ready in `' + workDir(chatId) + '`');
+        await client.sendMessage(chatId, '✅ Ready in `' + workDir(chatId) + '`');
+        break;
+      }
+      case '/new': {
+        await sessionRegistry.startFresh(chatId);
+        await client.sendMessage(chatId, '🆕 New session.');
         break;
       }
       case '/stop':
       case '/clear': {
-        const s = sessions.get(chatId);
-        if (s?.alive) {
-          // Disconnect preserves session on disk for resume
-          await s.disconnect();
-        }
-        sessions.delete(chatId);
+        await pauseSession(chatId);
         await client.sendMessage(chatId, '🛑 Session paused. Send a message to resume.');
         break;
       }
       case '/resume': {
         if (argStr.trim()) {
-          const result = await attachSessionById(argStr, chatId, {
-            client,
-            sessions,
-            sessionStore,
-            getWorkDir: workDir,
-            rememberWorkDir: (targetChatId: string, cwd: string) => {
-              workDirs.set(targetChatId, cwd);
-              sessionStore.setWorkDir(targetChatId, cwd);
-              restartManager.addWorkDir(cwd);
-            },
-            createSession: () => new Session(),
-            buildResumeOptions: (targetChatId: string, cwd: string, sessionId: string) =>
-              buildSessionOptions(targetChatId, cwd, sessionId),
-            registerSessionListeners: (session, targetChatId) =>
-              registerSessionListeners(session as Session, targetChatId),
-          });
+          const result = await attachSessionById(argStr, chatId, sessionMenuDeps);
           await client.sendMessage(chatId, result.message, { replyTo: msgId });
           break;
         }
@@ -1748,7 +1730,7 @@ async function main(): Promise<void> {
         break;
       }
       case '/cd': {
-        await handleCdCommand(args[0], chatId, { client, sessions, workDirs, getSession });
+        await handleCdCommand(args[0], chatId, { client, sessions, workDirs, getSession, pauseSession });
         sessionStore.setWorkDir(chatId, workDir(chatId));
         restartManager.addWorkDir(workDir(chatId));
         break;
@@ -2062,7 +2044,7 @@ async function main(): Promise<void> {
           } catch (e) {
             // Same reasoning as the timeout path: an unconfirmed abort may leave the turn
             // running and `busy` stuck, so drop the in-memory session (disk history kept).
-            suspendSession(chatId);
+            sessionRegistry.suspendSession(chatId, s);
             log.warn('[abort:failed]', `chat=${chatId}`, String(e));
             await client.sendMessage(
               chatId,
@@ -2622,24 +2604,7 @@ async function main(): Promise<void> {
     if (await handleConfigCallback(data, chatId, msgId, callbackId, configMenuDeps)) return;
     if (await handleAgentCallback(data, chatId, msgId, callbackId, { client, configStore, sessions, getSession }))
       return;
-    if (
-      await handleSessionCallback(data, chatId, msgId, callbackId, {
-        client,
-        sessions,
-        sessionStore,
-        getWorkDir: workDir,
-        rememberWorkDir: (targetChatId: string, cwd: string) => {
-          workDirs.set(targetChatId, cwd);
-          sessionStore.setWorkDir(targetChatId, cwd);
-          restartManager.addWorkDir(cwd);
-        },
-        createSession: () => new Session(),
-        buildResumeOptions: (targetChatId: string, cwd: string, sessionId: string) =>
-          buildSessionOptions(targetChatId, cwd, sessionId),
-        registerSessionListeners: (session, targetChatId) => registerSessionListeners(session as Session, targetChatId),
-      })
-    )
-      return;
+    if (await handleSessionCallback(data, chatId, msgId, callbackId, sessionMenuDeps)) return;
 
     // Handle user input responses (from ask_user tool)
     if (data.startsWith('input:')) {

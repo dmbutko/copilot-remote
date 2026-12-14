@@ -21,6 +21,7 @@ import {
 export type FileAttachment = Extract<NonNullable<MessageOptions['attachments']>[number], { type: 'file' }>;
 import { EventEmitter } from 'events';
 import { execFile } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import { log } from './log.js';
@@ -49,6 +50,16 @@ export class ModelUnavailableError extends Error {
 }
 
 export class TurnAbortedError extends Error {}
+
+/** The SDK rejected this exact send at admission, before it could run tools. */
+export class EvictedSessionError extends Error {
+  constructor(
+    readonly sessionId: string,
+    cause: unknown,
+  ) {
+    super(`Session ${sessionId} is no longer loaded`, { cause });
+  }
+}
 
 /** User input request from the agent (ask_user tool) */
 interface UserInputRequest {
@@ -284,6 +295,19 @@ export class Session extends EventEmitter {
   ): Promise<void> {
     const client = await Session.getSharedClient(opts, false);
     await client.deleteSession(sessionId);
+  }
+
+  /** An attached runtime, not this machine's filesystem, owns its workspace. */
+  static async remoteHistoryExists(id: string, opts: SessionOptions): Promise<boolean> {
+    const client = await Session.getSharedClient(opts, false);
+    const [entry] = await client.rpc.sessions.getClientMetadata({ sessionIds: [id], keys: [] });
+    if (entry?.sessionId !== id || (entry.status !== 'ok' && entry.status !== 'notFound')) {
+      throw new Error(`Cannot verify remote workspace: ${id}`);
+    }
+    if (entry.status === 'ok') return true;
+    const { exists } = await client.rpc.sessions.hasEvents({ sessionId: id });
+    if (typeof exists !== 'boolean') throw new Error(`Cannot verify remote journal: ${id}`);
+    return exists;
   }
 
   static async resetSharedClient(reason = 'unknown'): Promise<void> {
@@ -650,9 +674,33 @@ export class Session extends EventEmitter {
       provider: opts.provider,
     });
 
-    this.session = await this.client.createSession(this.buildConfig(opts));
+    const config = this.buildConfig(opts);
+    // Unnamed sessions need not persist until the first turn. /start and /new can be paused before then.
+    if (opts.sessionId) config.name = opts.sessionId;
+    this.session = await this.client.createSession(config);
+    if (opts.sessionId) {
+      if (this.session.sessionId !== opts.sessionId) throw new Error('SDK created a different session ID');
+      await this.confirmInitialJournal(this.client, opts.sessionId);
+    }
     this._alive = true;
     this.session.on((e: SessionEvent) => this.handleEvent(e));
+  }
+
+  private async confirmInitialJournal(client: CopilotClient, id: string): Promise<void> {
+    // The creation RPC can resolve just before the named session's first write.
+    for (const waitMs of [0, 25, 100, 250, 500, 1000, 2000]) {
+      if (waitMs) await delay(waitMs);
+      if (!(await client.rpc.sessions.hasEvents({ sessionId: id })).exists) continue;
+      const { cursorStatus, events } = await client.rpc.sessions.readPersistedEvents({ sessionId: id, max: 1 });
+      if (cursorStatus !== 'ok') throw new Error(`Could not verify the new session journal: ${id}`);
+      const first = events[0];
+      if (!first) continue;
+      if (first.type !== 'session.start' || first.data.sessionId !== id) {
+        throw new Error(`Unexpected new session journal header: ${id}`);
+      }
+      return;
+    }
+    throw new Error(`No persisted journal for the new session: ${id}`);
   }
 
   private handleEvent(e: SessionEvent): void {
@@ -955,7 +1003,18 @@ export class Session extends EventEmitter {
           bg.wake = null;
           w?.();
         };
+        let runObserved = false;
         rawUnsub = sdk.on((ev: SessionEvent) => {
+          if (
+            ev.type === 'user.message' ||
+            ev.type === 'assistant.turn_start' ||
+            ev.type === 'assistant.message' ||
+            ev.type === 'permission.requested' ||
+            ev.type === 'tool.execution_start' ||
+            ev.type === 'tool.execution_complete'
+          ) {
+            runObserved = true;
+          }
           switch (ev.type) {
             case 'subagent.started':
               if (!ev.data.parentId && ev.data.executionMode === 'background' && taskCalls.delete(ev.data.toolCallId)) {
@@ -1072,6 +1131,17 @@ export class Session extends EventEmitter {
         );
 
         const sdkResult = sdk.sendAndWait(sendOpts, this._turnTimeoutMs).catch((error: unknown) => {
+          if (
+            !runObserved &&
+            !reservation.currentTurnId &&
+            error instanceof Error &&
+            'code' in error &&
+            error.code === -32603 &&
+            error.message ===
+              `Request session.sendAndWait failed with message: Session not found for sessionId: ${sdk.sessionId}`
+          ) {
+            throw new EvictedSessionError(sdk.sessionId, error);
+          }
           // SDK v2 reports a confirmed aborted completion as a plain Error, not a broken session.
           if (error instanceof Error && error.message === 'The requested run was aborted before completion.') {
             throw new TurnAbortedError(error.message, { cause: error });
@@ -1422,7 +1492,12 @@ export class Session extends EventEmitter {
     }
 
     const { sessionId: _id, ...resumeOptions } = this.buildConfig(opts);
-    this.session = await this.client.resumeSession(sessionId, resumeOptions);
+    this.session = await this.client.resumeSession(sessionId, {
+      ...resumeOptions,
+      allowTranscriptRecovery: false,
+      continuePendingWork: false,
+    });
+    if (this.session.sessionId !== sessionId) throw new Error('SDK resumed a different session ID');
 
     // Config is authoritative over the session's persisted model. A journal can
     // name a retired model id (e.g. claude-opus-4.7-1m-internal); the SDK does
@@ -1441,7 +1516,6 @@ export class Session extends EventEmitter {
           });
         }
       } catch (e) {
-        await this.kill();
         throw new ModelUnavailableError(opts.model, e);
       }
     }
@@ -1463,7 +1537,7 @@ export class Session extends EventEmitter {
     await this.client?.deleteSession(id);
   }
 
-  async kill() {
+  async kill(confirmDetach = false) {
     this._alive = false;
     this._turnActive = false;
     this.activeTurnId = null;
@@ -1472,11 +1546,12 @@ export class Session extends EventEmitter {
     this.toolNameByCallId.clear();
     try {
       await this.session?.disconnect();
-    } catch {
-      /* ignore */
+    } catch (error) {
+      if (confirmDetach) throw error;
+    } finally {
+      if (this.client) Session.releaseClient();
+      this.session = null;
+      this.client = null;
     }
-    Session.releaseClient();
-    this.session = null;
-    this.client = null;
   }
 }

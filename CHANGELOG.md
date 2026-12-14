@@ -10,6 +10,7 @@
 - **Config validation at startup** — invalid entries in `allowedUsers` throw a clear error instead of silently locking everyone out.
 
 ### Reliability
+- **Preserve chat history on recovery** — resume the exact bound session or report a referenced error. A missing index row, timeout, or repeated resume failure never authorizes a fresh conversation. Only `/new` explicitly resets a chat; `/start` preserves it.
 - **Typing without reply starvation** — typing indicators bypass the local message limiter while retaining Telegram retry handling. Requests become busy before SDK startup and stay busy between model steps until root idle; queued requests start their typing/progress loop only when their send begins.
 - **Stable Copilot CLI** — pin runtime `1.0.85` instead of `1.0.84-7`, retaining SDK `1.0.9` and the existing per-chat settings behavior.
 - **Complete per-chat model footer** — when a chat uses a different model, replies include model, reasoning and the session's usable context budget, even if effort/tier labels match global defaults. Context figures use the same live budget as `/context`, not the catalogue maximum.

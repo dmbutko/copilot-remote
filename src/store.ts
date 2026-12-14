@@ -1,15 +1,14 @@
 // Copilot Remote — Session store backed by shared Copilot CLI SQLite database
 // Uses ~/.copilot/session-store.db for session metadata (shared with CLI)
 // Uses deterministic Telegram-derived session IDs by default.
-// Keeps ~/.copilot-remote/chat-sessions.json only for legacy migrations/fallback mappings.
-import { readFileSync, mkdirSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
+// Explicit bindings in ~/.copilot-remote/chat-sessions.json take precedence over derived IDs.
+import { readFileSync, mkdirSync, lstatSync, openSync, readSync, closeSync } from 'fs';
+import { join, dirname, basename } from 'path';
 import { log } from './log.js';
 import { atomicWriteSync } from './util/atomic-write.js';
 
 // node:sqlite is experimental (Node 22 needs --experimental-sqlite, Node 23+ has it auto).
-// Make it optional so the app degrades gracefully — /sessions and /search lose
-// summaries, turn counts, and FTS but everything else works fine.
+// Metadata displays are best-effort; history selection must not guess when an existing index is unreadable.
 let DatabaseSyncClass: (new (path: string, opts?: { open?: boolean; readOnly?: boolean }) => DatabaseSyncLike) | null =
   null;
 
@@ -24,9 +23,20 @@ try {
   log.info('[store] node:sqlite not available — session DB features disabled');
 }
 
-const DB_PATH = join(process.env.HOME ?? '/tmp', '.copilot', 'session-store.db');
-const CHAT_MAP_PATH = join(process.env.HOME ?? '/tmp', '.copilot-remote', 'chat-sessions.json');
-const WORK_DIR_PATH = join(process.env.HOME ?? '/tmp', '.copilot-remote', 'work-dirs.json');
+function statIfPresent(file: string) {
+  try {
+    return lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function checkSessionId(id: string): void {
+  if (!id || id === '.' || id === '..' || basename(id) !== id || /[\\\0]/.test(id)) {
+    throw new Error('Invalid stored session ID');
+  }
+}
 
 export interface SessionEntry {
   sessionId: string;
@@ -50,6 +60,11 @@ export class SessionStore {
   private chatMap: Record<string, { sessionId: string; model: string }> = {};
   private workDirMap: Record<string, string> = {};
   private db: DatabaseSyncLike | null = null;
+  private mappingError?: Error;
+  readonly stateDir: string;
+  private readonly dbPath: string;
+  private readonly chatMapPath: string;
+  private readonly workDirPath: string;
 
   static deterministicSessionId(chatId: string): string {
     const [chatPart, threadPart] = chatId.split(':');
@@ -65,27 +80,26 @@ export class SessionStore {
     return `${encoded.slice(0, threadIdx)}:${encoded.slice(threadIdx + threadMarker.length)}`;
   }
 
-  constructor() {
+  constructor(home = process.env.HOME ?? '/tmp', runtimeHome = process.env.COPILOT_HOME || join(home, '.copilot')) {
+    this.stateDir = join(runtimeHome, 'session-state');
+    this.dbPath = join(runtimeHome, 'session-store.db');
+    this.chatMapPath = join(home, '.copilot-remote', 'chat-sessions.json');
+    this.workDirPath = join(home, '.copilot-remote', 'work-dirs.json');
     this.loadChatMap();
     this.loadWorkDirMap();
-    this.openDb();
   }
 
   private openDb(): void {
-    if (!DatabaseSyncClass) return;
-    try {
-      if (existsSync(DB_PATH)) {
-        this.db = new DatabaseSyncClass(DB_PATH, { open: true, readOnly: true });
-        log.info('[store] Opened shared session DB:', DB_PATH);
-      }
-    } catch (e) {
-      log.error('[store] Failed to open session DB:', e);
-    }
+    if (this.db || !statIfPresent(this.dbPath)) return;
+    if (!DatabaseSyncClass) throw new Error('Cannot read the existing session index: node:sqlite unavailable');
+    this.db = new DatabaseSyncClass(this.dbPath, { open: true, readOnly: true });
+    log.info('[store] Opened shared session DB:', this.dbPath);
   }
 
   /** Get the session entry for a chat */
   get(chatId: string): SessionEntry | undefined {
-    return this.getResumeCandidates(chatId)[0];
+    const id = this.getSessionIds(chatId)[0];
+    return this.getExistingEntry(id, this.getMappedModel(id));
   }
 
   /** Get a session entry by Copilot session ID, including arbitrary CLI-created sessions. */
@@ -109,37 +123,72 @@ export class SessionStore {
     };
   }
 
-  /** Get resumable sessions for a chat, preferring the deterministic session ID. */
-  getResumeCandidates(chatId: string): SessionEntry[] {
-    const deterministicId = SessionStore.deterministicSessionId(chatId);
-    const legacyId = this.chatMap[chatId]?.sessionId;
-    const model = this.chatMap[chatId]?.model ?? '';
-    const candidates = [deterministicId, ...(legacyId && legacyId !== deterministicId ? [legacyId] : [])];
-
-    return candidates
-      .map((sessionId) => this.getExistingEntry(sessionId, model))
-      .filter((entry): entry is SessionEntry => !!entry);
+  sessionDir(id: string): string {
+    checkSessionId(id);
+    return join(this.stateDir, id);
   }
 
-  /** All known candidate session IDs for a chat, deterministic first. */
+  historyTarget(chatId: string, required?: string, mustResume = true) {
+    const [bound] = this.getSessionIds(chatId);
+    const mapped = this.chatMap[chatId]?.sessionId;
+    if (required && bound !== required) throw new Error('Chat attachment changed during recovery');
+    const id = required ?? bound;
+    const row = this.getDbSession(id, true);
+    return { id, cwd: row?.cwd || this.getWorkDir(chatId), known: !!((required && mustResume) || mapped || row) };
+  }
+
+  /** A missing index row never makes an existing workspace a new chat. */
+  hasJournal(id: string): boolean {
+    const directory = this.sessionDir(id);
+    const existing = statIfPresent(directory);
+    if (!existing) return false;
+    if (!existing.isDirectory()) throw new Error(`Not a session directory: ${id}`);
+    const file = join(directory, 'events.jsonl');
+    const journal = statIfPresent(file);
+    if (!journal?.isFile() || !journal.size) throw new Error(`Missing or empty session journal: ${id}`);
+    // Validate identity without reading a potentially gigabyte-sized transcript.
+    const fd = openSync(file, 'r');
+    try {
+      const buffer = Buffer.alloc(Math.min(journal.size, 64 * 1024));
+      const head = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
+      const end = head.indexOf(10);
+      if (end < 0) throw new Error(`Unverifiable session header: ${id}`);
+      let first;
+      try {
+        first = JSON.parse(head.toString('utf8', 0, end));
+      } catch {
+        throw new Error(`Invalid session header: ${id}`);
+      }
+      if (first?.type !== 'session.start' || first.data?.sessionId !== id) {
+        throw new Error(`Session journal identity mismatch: ${id}`);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  }
+
+  isBoundElsewhere(chatId: string, id: string): boolean {
+    if (this.mappingError) throw this.mappingError;
+    return Object.entries(this.chatMap).some(([chat, entry]) => chat !== chatId && entry.sessionId === id);
+  }
+
+  /** The explicit attachment is authoritative. Other IDs are only for explicit /new archival. */
   getSessionIds(chatId: string): string[] {
+    if (this.mappingError) throw this.mappingError;
     const deterministicId = SessionStore.deterministicSessionId(chatId);
+    checkSessionId(deterministicId);
     const legacyId = this.chatMap[chatId]?.sessionId;
-    return [...new Set([deterministicId, ...(legacyId && legacyId !== deterministicId ? [legacyId] : [])])];
+    return [...new Set([...(legacyId ? [legacyId] : []), deterministicId])];
   }
 
   /** Map a chat to a session */
   set(chatId: string, entry: SessionEntry): void {
-    const deterministicId = SessionStore.deterministicSessionId(chatId);
-    if (entry.sessionId === deterministicId) {
-      if (this.chatMap[chatId]) {
-        delete this.chatMap[chatId];
-        this.saveChatMap();
-      }
-      return;
-    }
-    this.chatMap[chatId] = { sessionId: entry.sessionId, model: entry.model };
-    this.saveChatMap();
+    if (this.mappingError) throw this.mappingError;
+    checkSessionId(entry.sessionId);
+    const old = this.chatMap[chatId];
+    if (old?.sessionId === entry.sessionId && old.model === entry.model) return;
+    this.saveChatMap({ ...this.chatMap, [chatId]: { sessionId: entry.sessionId, model: entry.model } });
   }
 
   /** Touch = no-op (DB updated_at is managed by SDK) */
@@ -147,8 +196,11 @@ export class SessionStore {
 
   /** Remove chat→session mapping */
   delete(chatId: string): void {
-    delete this.chatMap[chatId];
-    this.saveChatMap();
+    if (this.mappingError) throw this.mappingError;
+    if (!this.chatMap[chatId]) return;
+    const next = { ...this.chatMap };
+    delete next[chatId];
+    this.saveChatMap(next);
   }
 
   /** Get persisted working directory for a chat */
@@ -175,8 +227,9 @@ export class SessionStore {
 
   /** List all sessions from SQLite DB, sorted by most recent */
   list(): [string, SessionEntry][] {
-    if (!this.db) return this.legacyList();
     try {
+      this.openDb();
+      if (!this.db) return this.legacyList();
       const rows = this.db
         .prepare('SELECT id, cwd, summary, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT 20')
         .all() as unknown as DbSession[];
@@ -212,8 +265,9 @@ export class SessionStore {
 
   /** Search sessions using FTS5 index */
   search(query: string, limit = 5): { sessionId: string; snippet: string; summary: string | null }[] {
-    if (!this.db) return [];
     try {
+      this.openDb();
+      if (!this.db) return [];
       const rows = this.db
         .prepare(
           `SELECT DISTINCT s.id, s.summary, snippet(search_index, 0, '<b>', '</b>', '...', 32) as snip
@@ -232,8 +286,9 @@ export class SessionStore {
 
   /** Get turn count for a session */
   getTurnCount(sessionId: string): number {
-    if (!this.db) return 0;
     try {
+      this.openDb();
+      if (!this.db) return 0;
       const row = this.db
         .prepare('SELECT COUNT(*) as cnt FROM turns WHERE session_id = ?')
         .get(sessionId) as unknown as { cnt: number };
@@ -243,11 +298,14 @@ export class SessionStore {
     }
   }
 
-  private getDbSession(sessionId: string): DbSession | undefined {
-    if (!this.db) return undefined;
+  private getDbSession(sessionId: string, strict = false): DbSession | undefined {
     try {
+      this.openDb();
+      if (!this.db) return undefined;
       return this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId) as unknown as DbSession | undefined;
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
+      log.warn('[store] Session metadata unavailable:', error);
       return undefined;
     }
   }
@@ -287,35 +345,37 @@ export class SessionStore {
 
   private loadChatMap(): void {
     try {
-      this.chatMap = JSON.parse(readFileSync(CHAT_MAP_PATH, 'utf-8'));
-    } catch {
-      // Try migrating from old sessions.json
-      try {
-        const oldPath = join(process.env.HOME ?? '/tmp', '.copilot-remote', 'sessions.json');
-        const old = JSON.parse(readFileSync(oldPath, 'utf-8')) as Record<string, SessionEntry>;
-        for (const [chatId, entry] of Object.entries(old)) {
-          this.chatMap[chatId] = { sessionId: entry.sessionId, model: entry.model };
+      const current = statIfPresent(this.chatMapPath);
+      const file = current ? this.chatMapPath : join(dirname(this.chatMapPath), 'sessions.json');
+      if (!current && !statIfPresent(file)) return;
+      const data = JSON.parse(readFileSync(file, 'utf8'));
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid chat mapping file');
+      for (const [chatId, entry] of Object.entries(data)) {
+        if (!entry || typeof entry !== 'object' || !('sessionId' in entry) || typeof entry.sessionId !== 'string') {
+          throw new Error('Invalid chat mapping');
         }
-        this.saveChatMap();
-        log.info('[store] Migrated from sessions.json → chat-sessions.json');
-      } catch {
-        this.chatMap = {};
+        checkSessionId(entry.sessionId);
+        this.chatMap[chatId] = {
+          sessionId: entry.sessionId,
+          model: 'model' in entry && typeof entry.model === 'string' ? entry.model : '',
+        };
       }
+      if (!current) this.saveChatMap();
+    } catch (cause) {
+      this.mappingError = new Error('Cannot verify saved chat mappings', { cause });
+      log.error('[store]', this.mappingError);
     }
   }
 
-  private saveChatMap(): void {
-    try {
-      mkdirSync(dirname(CHAT_MAP_PATH), { recursive: true });
-      atomicWriteSync(CHAT_MAP_PATH, JSON.stringify(this.chatMap, null, 2));
-    } catch {
-      /* ignore */
-    }
+  private saveChatMap(next = this.chatMap): void {
+    mkdirSync(dirname(this.chatMapPath), { recursive: true });
+    atomicWriteSync(this.chatMapPath, JSON.stringify(next, null, 2), { mode: 0o600 });
+    this.chatMap = next;
   }
 
   private loadWorkDirMap(): void {
     try {
-      this.workDirMap = JSON.parse(readFileSync(WORK_DIR_PATH, 'utf-8'));
+      this.workDirMap = JSON.parse(readFileSync(this.workDirPath, 'utf-8'));
     } catch {
       this.workDirMap = {};
     }
@@ -323,8 +383,8 @@ export class SessionStore {
 
   private saveWorkDirMap(): void {
     try {
-      mkdirSync(dirname(WORK_DIR_PATH), { recursive: true });
-      atomicWriteSync(WORK_DIR_PATH, JSON.stringify(this.workDirMap, null, 2));
+      mkdirSync(dirname(this.workDirPath), { recursive: true });
+      atomicWriteSync(this.workDirPath, JSON.stringify(this.workDirMap, null, 2));
     } catch {
       /* ignore */
     }

@@ -45,6 +45,7 @@ describe('handleCdCommand', () => {
         client,
         sessions,
         workDirs,
+        pauseSession: async () => {},
         getSession: async (chatId: string) => {
           getSessionCalls.push(chatId);
           return { alive: true };
@@ -87,6 +88,10 @@ describe('handleCdCommand', () => {
         client,
         sessions,
         workDirs,
+        pauseSession: async (chatId) => {
+          await sessions.get(chatId)?.kill?.();
+          sessions.delete(chatId);
+        },
         getSession: async () => ({ alive: true }),
       });
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { CopilotClient, RuntimeConnection, type Model } from '@microsoft/copilot-sdk';
-import { Session, TurnAbortedError } from '../session.js';
+import { EvictedSessionError, Session, TurnAbortedError } from '../session.js';
 import type { AssistantPlanEvent } from '../session.js';
 import { resolveModel, resolveReasoning } from '../chat-model.js';
 
@@ -216,6 +216,69 @@ describe('model catalogue refresh', () => {
 });
 
 describe('Session', () => {
+  it('does not expose a new chat until its exact pre-turn journal has persisted', async (t) => {
+    const client = new CopilotClient({ mode: 'coding-agent', runtime: RuntimeConnection.forTcp('127.0.0.1', 4141) });
+    const sdk = createFakeSdkSession();
+    const probing = createGate();
+    const written = createGate();
+    let checks = 0;
+    let headerId = sdk.sessionId;
+    t.mock.method(client, 'createSession', async (options: { name?: string }) => {
+      assert.equal(options.name, sdk.sessionId);
+      return sdk;
+    });
+    Object.defineProperty(client, 'connection', {
+      value: {
+        async sendRequest(method: string) {
+          if (method === 'sessions.hasEvents') return { exists: ++checks > 1 };
+          assert.equal(method, 'sessions.readPersistedEvents');
+          probing.resolve();
+          await written.promise;
+          return { cursorStatus: 'ok', events: [{ type: 'session.start', data: { sessionId: headerId } }] };
+        },
+      },
+    });
+    const original = Session['getSharedClient'];
+    t.after(() => {
+      Session['getSharedClient'] = original;
+    });
+    Session['getSharedClient'] = async () => client;
+
+    const options = { cwd: '/tmp', sessionId: sdk.sessionId };
+    const session = new Session();
+    const opened = session.start(options);
+    await Promise.race([probing.promise, opened.then(() => assert.fail('reported ready before checking the journal'))]);
+    assert.equal(session.alive, false);
+    written.resolve();
+    await opened;
+    assert.equal(session.alive, true);
+
+    headerId = 'different-workspace';
+    const rejected = new Session();
+    await assert.rejects(rejected.start(options), /Unexpected new session journal/);
+    assert.equal(rejected.alive, false);
+  });
+
+  it('marks only the exact SDK admission refusal for this ID as safe to replay', async () => {
+    const session = createTestSession();
+    const refused = 'Request session.sendAndWait failed with message: Session not found for sessionId: fake-session-id';
+    for (const [message, code, accepted, retry] of [
+      [refused, -32603, false, true],
+      [refused, -32603, true, false],
+      [refused + '-other', -32603, false, false],
+      [refused, -1234, false, false],
+      ['MCP server: Session not found', -32603, false, false],
+      ['timeout', -32603, false, false],
+    ] as const) {
+      const error = Object.assign(new Error(message), { code });
+      const sdk = createFakeSdkSession(async () => {
+        if (accepted) sdk.emit({ type: 'user.message', data: { content: 'first' } });
+        throw error;
+      });
+      session.session = sdk;
+      await assert.rejects(session.send('first'), (e) => (retry ? e instanceof EvictedSessionError : e === error));
+    }
+  });
   it('distinguishes a v2-aborted completion from a broken session and releases the next send', async () => {
     const session = createTestSession();
     const error = new Error('The requested run was aborted before completion.');

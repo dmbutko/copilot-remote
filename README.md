@@ -97,7 +97,7 @@ Like Claude Remote Control, the important bit is that the local process must sta
 - **Voice messages** — transcribed and forwarded to Copilot
 - **Photos & documents** — sent as context
 - **Infinite sessions** — automatic context compaction, no token limit crashes
-- **Session persistence** — deterministic Telegram chat/topic session IDs survive restarts and line up cleanly with CLI resume
+- **Session persistence** — new Telegram sessions are named with their chat/topic ID and can be paused and resumed even before the first message. Existing session names and attached IDs are preserved.
 - **Custom agents** — use workspace `.copilot/agents/` definitions
 - **Custom tools** — Copilot can send you Telegram notifications
 - **Self-development hooks** — watch config, MCP wiring, prompts, skills, and agents, then restart cleanly to load new capabilities
@@ -106,8 +106,9 @@ Like Claude Remote Control, the important bit is that the local process must sta
 
 | Command | What it does |
 |---------|-------------|
-| `/new` | Fresh session |
-| `/stop` | Kill session |
+| `/start [dir]` | Open or resume this chat without discarding history |
+| `/new` | Explicitly start fresh; the previous local chat journal is archived |
+| `/stop` | Pause the session; keep its history |
 | `/attach <session-id>` | Manually attach any known Copilot session |
 | `/sessionid [session-id]` | Print a copy-friendly session id + resume command |
 | `/cd <dir>` | Change working directory (restarts session) |
@@ -166,7 +167,7 @@ Environment-variable equivalent (comma-separated): `COPILOT_REMOTE_ALLOWED_USERS
 
 - **`turnTimeoutMs`** *(default `1800000` = 30 min)* — maximum time to wait for the Copilot agent to finish a single turn. Tool-heavy turns (Playwright browsing, deep research, long shell commands) routinely exceed the SDK's 60-second built-in default, so the bridge raises it. Set higher for long autopilot runs, lower for quick-cancel UX. Env: `COPILOT_REMOTE_TURN_TIMEOUT_MS`.
 
-  When a timeout fires **after the agent has already started streaming**, the session is **preserved** (the SDK timeout doesn't actually abort the agent's in-flight work), and you can send another message to keep going. When a timeout fires before any agent activity, the session is reset as before — that path catches genuinely wedged sessions.
+  A timeout does not prove a request was never processed, so the bridge does not replay it. Only an exact SDK refusal for an evicted session before the request started is retried once, after resuming the same conversation. If a previously used chat cannot be verified or resumed, the bridge reports an error instead of creating or archiving a session.
 
 ### BYOK providers
 

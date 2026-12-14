@@ -6,7 +6,6 @@ interface CdClient {
 
 interface CdSession {
   alive?: boolean;
-  kill?: () => void | Promise<void>;
 }
 
 export interface CdCommandDeps {
@@ -14,6 +13,7 @@ export interface CdCommandDeps {
   sessions: Map<string, CdSession>;
   workDirs: Map<string, string>;
   getSession: (chatId: string) => Promise<unknown>;
+  pauseSession: (chatId: string) => Promise<void>;
 }
 
 export async function handleCdCommand(arg: string | undefined, chatId: string, deps: CdCommandDeps): Promise<boolean> {
@@ -28,18 +28,14 @@ export async function handleCdCommand(arg: string | undefined, chatId: string, d
     return true;
   }
 
-  deps.workDirs.set(chatId, newDir);
-  const oldSession = deps.sessions.get(chatId);
-
-  if (oldSession?.alive) {
-    await oldSession.kill?.();
-    deps.sessions.delete(chatId);
-    await deps.client.sendMessage(chatId, '📂 `' + newDir + '`\nRestarting session...');
-  } else {
-    await deps.client.sendMessage(chatId, '📂 `' + newDir + '`\nStarting session...');
-  }
-
+  const wasAlive = deps.sessions.get(chatId)?.alive;
   try {
+    await deps.pauseSession(chatId);
+    deps.workDirs.set(chatId, newDir);
+    await deps.client.sendMessage(
+      chatId,
+      '📂 `' + newDir + '`\n' + (wasAlive ? 'Restarting' : 'Starting') + ' session...',
+    );
     await deps.getSession(chatId);
     await deps.client.sendMessage(chatId, '✅ Ready in `' + newDir + '`');
   } catch (error) {

@@ -21,7 +21,7 @@ export interface ConfigMenuDeps {
   getSession: (chatId: string) => Promise<Session>;
   workDir: (id: string) => string;
   bin: string;
-  suspendSession: (chatId: string) => void;
+  suspendSession: (chatId: string) => Promise<void>;
 }
 
 function pfx(chatId: string, data: string): string {
@@ -300,7 +300,7 @@ export async function sendModelPicker(chatId: string, editId: number, deps: Conf
  * without githubToken mismatch the prewarm and always throw).
  */
 async function rebuildSavedSession(chatId: string, deps: ConfigMenuDeps): Promise<void> {
-  deps.suspendSession(chatId);
+  await deps.suspendSession(chatId);
   await deps.getSession(chatId);
 }
 
@@ -319,18 +319,16 @@ export async function handleConfigCallback(
   const cfg = (_key?: string) => configStore.getGlobal();
   const setCfg = (key: string, updates: Partial<ChatConfig>) => configStore.set(key, updates, true);
 
-  // Apply a config change by rebuilding the saved session. On failure, suspend
-  // the (already-deleted) live session so the next message lazily recreates.
+  // The registry detaches failed handles; a later message retries the same conversation.
   // revertOnFailure=true (reason/ctx): restore the prior config. =false (model):
   // KEEP the validated new model — reverting could re-pin a bad prior config and
-  // re-lock the user; a fresh session next message will use the new model.
+  // re-lock the user; the next resume will use the new model.
   const rebuildOrRevert = async (prev: ChatConfig, next: ChatConfig, revertOnFailure = true): Promise<void> => {
     setCfg(chatId, next);
     try {
       await rebuildSavedSession(chatId, deps);
     } catch (e) {
       log.warn('[config] rebuild failed:', e);
-      deps.suspendSession(chatId);
       if (revertOnFailure) {
         setCfg(chatId, prev);
         client.answerCallback?.(callbackId, "Couldn't apply change — reverted.");
@@ -446,9 +444,7 @@ export async function handleConfigCallback(
     c.excludedTools = [...excluded];
     setCfg(chatId, c);
     await sendToolsMenu(chatId, msgId, deps);
-    const old = sessions.get(chatId);
-    if (old?.alive) await old.disconnect();
-    sessions.delete(chatId);
+    await deps.suspendSession(chatId);
     return true;
   }
 
@@ -520,10 +516,7 @@ export async function handleConfigCallback(
     c.autopilot = !c.autopilot;
     c.mode = c.autopilot ? 'autopilot' : 'interactive';
     setCfg(chatId, c);
-    const old = sessions.get(chatId);
-    if (old?.alive) await old.disconnect();
-    sessions.delete(chatId);
-    deps.suspendSession(chatId);
+    await deps.suspendSession(chatId);
     await sendConfigMenu(chatId, deps, msgId);
     return true;
   }
@@ -535,13 +528,7 @@ export async function handleConfigCallback(
     c.mode = newMode;
     c.autopilot = newMode === 'autopilot';
     setCfg(chatId, c);
-    const old = sessions.get(chatId);
-    if (old?.alive) {
-      log.debug(`Killing session for mode switch [${chatId}]`);
-      await old.disconnect();
-    }
-    sessions.delete(chatId);
-    deps.suspendSession(chatId);
+    await deps.suspendSession(chatId);
     log.info(`Mode: ${newMode} [${chatId}]`);
     await sendConfigMenu(chatId, deps, msgId);
     return true;
