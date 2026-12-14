@@ -165,6 +165,10 @@ Environment-variable equivalent (comma-separated): `COPILOT_REMOTE_ALLOWED_USERS
 
 ### Timeouts
 
+- **`sessionIdleTimeoutSeconds`** *(default `0` = off)* — when the bridge starts its own CLI, set this to `1800` to unload quiet chats after 30 minutes of inactivity. The CLI checks periodically, not at the exact second. History stays on disk; the next prompt resumes the same conversation or returns an error with a reference. This is separate from the running-turn timeout. With `cliUrl`, configure idle unloading on the external runtime instead.
+
+  **Troubleshooting:** `journalctl --user -u copilot-remote --grep='session:idle-policy|session:evicted-handle|prompt:retry-resume|session:history-error'` shows the effective timer and recovery requests. Use the reply's `Reference` to find its specific failure. The owned CLI logs actual cleanup at **info** in `~/.copilot/logs/process-<timestamp>-<CLI-pid>.log` (under `COPILOT_HOME` if set). Look for `has been idle for`, `Cleaned up stale session`, or `Failed to cleanup stale session`. An evicted-handle log alone does not establish that the idle timer caused it.
+
 - **`turnTimeoutMs`** *(default `1800000` = 30 min)* — maximum time to wait for the Copilot agent to finish a single turn. Tool-heavy turns (Playwright browsing, deep research, long shell commands) routinely exceed the SDK's 60-second built-in default, so the bridge raises it. Set higher for long autopilot runs, lower for quick-cancel UX. Env: `COPILOT_REMOTE_TURN_TIMEOUT_MS`.
 
   A timeout does not prove a request was never processed, so the bridge does not replay it. Only an exact SDK refusal for an evicted session before the request started is retried once, after resuming the same conversation. If a previously used chat cannot be verified or resumed, the bridge reports an error instead of creating or archiving a session.

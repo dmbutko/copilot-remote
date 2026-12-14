@@ -3,7 +3,24 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { ConfigStore, DEFAULT_CONFIG, normalizeMessageMode, normalizeContextTier } from '../config-store.js';
+import {
+  ConfigStore,
+  DEFAULT_CONFIG,
+  normalizeMessageMode,
+  normalizeContextTier,
+  resolveSessionIdleTimeout,
+} from '../config-store.js';
+
+describe('owned runtime idle timeout', () => {
+  it('is opt-in and cannot silently configure a remote server or coerce a typo', () => {
+    assert.equal(resolveSessionIdleTimeout(undefined), 0);
+    assert.equal(resolveSessionIdleTimeout(0, 'localhost:4141'), 0);
+    assert.throws(() => resolveSessionIdleTimeout(1800, 'localhost:4141'), /configure idle unloading on that runtime/);
+    for (const invalid of [-1, 0.5, '1800', true, null, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(() => resolveSessionIdleTimeout(invalid), /non-negative integer/);
+    }
+  });
+});
 
 describe('ConfigStore', () => {
   // Tests use a per-suite tmpdir for config so they don't mutate the real

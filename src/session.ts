@@ -72,6 +72,7 @@ export interface SessionOptions {
   sessionId?: string;
   binary?: string;
   cliUrl?: string;
+  sessionIdleTimeoutSeconds?: number;
   model?: string;
   autopilot?: boolean;
   agent?: string;
@@ -163,6 +164,11 @@ interface BackgroundFollowup {
   done: boolean;
 }
 
+type SharedClientOptions = Pick<
+  SessionOptions,
+  'binary' | 'cliUrl' | 'sessionIdleTimeoutSeconds' | 'githubToken' | 'provider'
+>;
+
 export class Session extends EventEmitter {
   // Shared CopilotClient — one CLI process for all sessions
   private static sharedClient: CopilotClient | null = null;
@@ -170,12 +176,7 @@ export class Session extends EventEmitter {
   private static sharedClientSignature: string | null = null;
   private static clientRefCount = 0;
 
-  private static buildSharedClientOptions(opts?: {
-    binary?: string;
-    cliUrl?: string;
-    githubToken?: string;
-    provider?: RemoteProviderConfig;
-  }): CopilotClientOptions {
+  private static buildSharedClientOptions(opts?: SharedClientOptions): CopilotClientOptions {
     // An attached TCP runtime manages its own authentication.
     if (opts?.cliUrl) {
       const endpoint = opts.cliUrl.match(/^(?:http:\/\/)?(?:(?:\[([^\]]+)\]|([^:/?#@]*)):)?(\d+)\/?$/);
@@ -190,24 +191,20 @@ export class Session extends EventEmitter {
 
     return {
       mode: 'coding-agent',
-      runtime: RuntimeConnection.forSpawnedStdio(opts?.binary ? { path: opts.binary } : undefined),
+      runtime: RuntimeConnection.forSpawnedStdio({
+        ...(opts?.binary ? { path: opts.binary } : {}),
+        ...(opts?.sessionIdleTimeoutSeconds ? { sessionIdleTimeoutSeconds: opts.sessionIdleTimeoutSeconds } : {}),
+      }),
+      ...(opts?.sessionIdleTimeoutSeconds ? { observability: { logLevel: 'info' as const } } : {}),
       github: opts?.provider ? { useLoggedInUser: false } : opts?.githubToken ? { token: opts.githubToken } : undefined,
     };
   }
 
-  private static getSharedClientSignature(opts?: {
-    binary?: string;
-    cliUrl?: string;
-    githubToken?: string;
-    provider?: RemoteProviderConfig;
-  }): string {
+  private static getSharedClientSignature(opts?: SharedClientOptions): string {
     return JSON.stringify(Session.buildSharedClientOptions(opts));
   }
 
-  private static async getSharedClient(
-    opts?: { binary?: string; cliUrl?: string; githubToken?: string; provider?: RemoteProviderConfig },
-    retain = true,
-  ): Promise<CopilotClient> {
+  private static async getSharedClient(opts?: SharedClientOptions, retain = true): Promise<CopilotClient> {
     const signature = Session.getSharedClientSignature(opts);
 
     if (Session.sharedClient) {
@@ -237,6 +234,12 @@ export class Session extends EventEmitter {
       .then(() => {
         Session.sharedClient = client;
         Session.sharedClientStarting = null;
+        if (opts?.cliUrl) {
+          log.info('[session:idle-policy] transport=external managedBy=server');
+        } else {
+          const seconds = opts?.sessionIdleTimeoutSeconds ?? 0;
+          log.info('[session:idle-policy]', `timeoutSeconds=${seconds}`, seconds ? 'cliLogLevel=info' : 'disabled');
+        }
       })
       .catch((error) => {
         Session.sharedClientStarting = null;
@@ -248,12 +251,7 @@ export class Session extends EventEmitter {
     return client;
   }
 
-  static async prewarmSharedClient(opts?: {
-    binary?: string;
-    cliUrl?: string;
-    githubToken?: string;
-    provider?: RemoteProviderConfig;
-  }): Promise<void> {
+  static async prewarmSharedClient(opts?: SharedClientOptions): Promise<void> {
     await Session.getSharedClient(opts, false);
   }
 
@@ -263,12 +261,7 @@ export class Session extends EventEmitter {
    * (possibly broken) per-chat session. Uses getSharedClient so it awaits an
    * in-flight prewarm and recreates after a reset, bypassing the SDK's cache.
    */
-  static async listModelsShared(opts?: {
-    binary?: string;
-    cliUrl?: string;
-    githubToken?: string;
-    provider?: RemoteProviderConfig;
-  }): Promise<Model[]> {
+  static async listModelsShared(opts?: SharedClientOptions): Promise<Model[]> {
     return Session.listModelsFresh(opts);
   }
 
@@ -278,12 +271,7 @@ export class Session extends EventEmitter {
    * alive at zero references), so session teardown does NOT refresh it. Callers
    * that must prove a model is really gone have to bypass that cache.
    */
-  static async listModelsFresh(opts?: {
-    binary?: string;
-    cliUrl?: string;
-    githubToken?: string;
-    provider?: RemoteProviderConfig;
-  }): Promise<Model[]> {
+  static async listModelsFresh(opts?: SharedClientOptions): Promise<Model[]> {
     const client = await Session.getSharedClient(opts, false);
     const res = await client.rpc.models.list({});
     return res.models;
@@ -291,7 +279,7 @@ export class Session extends EventEmitter {
 
   static async deletePersistedSession(
     sessionId: string,
-    opts?: { binary?: string; cliUrl?: string; githubToken?: string; provider?: RemoteProviderConfig },
+    opts?: SharedClientOptions,
   ): Promise<void> {
     const client = await Session.getSharedClient(opts, false);
     await client.deleteSession(sessionId);
@@ -667,12 +655,7 @@ export class Session extends EventEmitter {
     this._messageMode = opts.messageMode;
     this._turnTimeoutMs = opts.turnTimeoutMs && opts.turnTimeoutMs > 0 ? opts.turnTimeoutMs : undefined;
 
-    this.client = await Session.getSharedClient({
-      binary: opts.binary,
-      cliUrl: opts.cliUrl,
-      githubToken: opts.githubToken,
-      provider: opts.provider,
-    });
+    this.client = await Session.getSharedClient(opts);
 
     const config = this.buildConfig(opts);
     // Unnamed sessions need not persist until the first turn. /start and /new can be paused before then.
@@ -1483,12 +1466,7 @@ export class Session extends EventEmitter {
     this._turnTimeoutMs = opts.turnTimeoutMs && opts.turnTimeoutMs > 0 ? opts.turnTimeoutMs : undefined;
 
     if (!this.client) {
-      this.client = await Session.getSharedClient({
-        binary: opts.binary,
-        cliUrl: opts.cliUrl,
-        githubToken: opts.githubToken,
-        provider: opts.provider,
-      });
+      this.client = await Session.getSharedClient(opts);
     }
 
     const { sessionId: _id, ...resumeOptions } = this.buildConfig(opts);

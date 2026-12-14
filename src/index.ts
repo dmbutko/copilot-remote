@@ -7,7 +7,7 @@ import { MockTelegramHarness } from './testing/mock-telegram-harness.js';
 import { TelegramClient } from './telegram.js';
 import { SessionStore } from './store.js';
 import { SessionHistoryError, SessionRegistry } from './session-registry.js';
-import { ConfigStore, type ChatConfig, type PermKind } from './config-store.js';
+import { ConfigStore, resolveSessionIdleTimeout, type ChatConfig, type PermKind } from './config-store.js';
 import { discoverAgents } from './agent-discovery.js';
 import { loadMcpServers, formatServerConfigDetails, getConfigPaths } from './mcp-config.js';
 import { handleAgentCallback } from './agent-menu.js';
@@ -127,6 +127,7 @@ function loadConfig() {
     botToken,
     allowedUsers,
     turnTimeoutMs,
+    sessionIdleTimeoutSeconds: resolveSessionIdleTimeout(file.sessionIdleTimeoutSeconds, cliUrl),
     workDir: file.workDir ?? process.env.COPILOT_REMOTE_WORKDIR ?? process.cwd(),
     copilotBinary: file.copilotBinary ?? process.env.COPILOT_REMOTE_BINARY,
     cliUrl,
@@ -228,17 +229,19 @@ async function main(): Promise<void> {
         profilePhoto: config.profilePhoto,
       });
 
-  void Session.prewarmSharedClient({
+  const runtimeOptions = {
     binary: bin,
     cliUrl: config.cliUrl,
     githubToken: config.githubToken,
     provider: config.provider,
-  })
+    sessionIdleTimeoutSeconds: config.sessionIdleTimeoutSeconds,
+  };
+  void Session.prewarmSharedClient(runtimeOptions)
     .then(() => {
       log.info('Prewarmed Copilot client');
     })
     .catch((e) => {
-      log.debug('Copilot client prewarm failed:', e);
+      log.warn('Copilot client prewarm failed:', e);
     });
 
   // ── Per-chat state ──
@@ -503,12 +506,7 @@ async function main(): Promise<void> {
     if (!pinned) return;
     let models: Model[];
     try {
-      models = await Session.listModelsFresh({
-        binary: bin,
-        cliUrl: config.cliUrl,
-        githubToken: config.githubToken,
-        provider: config.provider,
-      });
+      models = await Session.listModelsFresh(runtimeOptions);
     } catch {
       return; // Can't prove it's gone — leave the pin alone.
     }
@@ -690,15 +688,13 @@ async function main(): Promise<void> {
     return {
       cwd,
       sessionId: sessionIdOverride ?? SessionStore.deterministicSessionId(chatId),
-      binary: bin,
-      cliUrl: config.cliUrl,
+      ...runtimeOptions,
       model: c.model,
       autopilot: c.autopilot,
       reasoningEffort: c.reasoningEffort || undefined,
       contextTier: c.contextTier,
       agent: c.agent ?? undefined,
       topicContext: client.getTopicName?.(chatId),
-      githubToken: config.githubToken,
       infiniteSessions: c.infiniteSessions,
       messageMode: c.messageMode || undefined,
       turnTimeoutMs: config.turnTimeoutMs,
@@ -794,13 +790,7 @@ async function main(): Promise<void> {
     configStore,
     sessions,
     sessionStore,
-    listModels: () =>
-      Session.listModelsShared({
-        binary: bin,
-        cliUrl: config.cliUrl,
-        githubToken: config.githubToken,
-        provider: config.provider,
-      }),
+    listModels: () => Session.listModelsShared(runtimeOptions),
     getSession,
     workDir: (id: string) => workDir(id),
     bin,
@@ -1417,11 +1407,11 @@ async function main(): Promise<void> {
         if (streamMsgId) await client.deleteMessage?.(chatId, streamMsgId);
         return;
       }
-      log.error('[prompt:error]', sendErr);
       const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
       const isTimeout = errMsg.toLowerCase().includes('timeout');
       const hadNoCopilotEvents = firstDeltaAt === null && firstStreamPhase === null;
       if (sendErr instanceof EvictedSessionError && attempt === 1) {
+        log.info('[session:evicted-handle]', `req=${promptTraceId}`, `chat=${chatId}`, `sessionId=${sendErr.sessionId}`);
         try {
           const restored = await sessionRegistry.recoverEvicted(chatId, session, sendErr.sessionId);
           await discardPlaceholder();
@@ -1445,6 +1435,7 @@ async function main(): Promise<void> {
         }
       }
 
+      log.error('[prompt:error]', `req=${promptTraceId}`, sendErr);
       // Kill the broken session so it doesn't linger
       // EXCEPTION: a turn-timeout AFTER first delta means the agent was actively producing
       // events and is just doing slow work, so we keep the session (SDK abort leaves it valid

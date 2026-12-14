@@ -65,6 +65,8 @@ export interface ChatConfig {
 /** Global config fields from config.json (not per-chat) */
 export interface GlobalConfig {
   cliUrl?: string;
+  /** Unload inactive sessions in the bridge-owned CLI; 0 or unset keeps them loaded. */
+  sessionIdleTimeoutSeconds?: number;
   provider?: RemoteProviderConfig;
   logLevel?: string;
   logging?: {
@@ -103,7 +105,6 @@ export interface GlobalConfig {
    * if discovered config conflicts with copilot-remote's explicit `mcpServers`).
    */
   enableCliConfigDiscovery?: boolean;
-  /** Idle timeout in minutes — kills turn if no SDK events. 0 = disabled. Default: 15 */
   selfDevelopment?: {
     enabled?: boolean;
     autoRestart?: boolean;
@@ -116,6 +117,17 @@ export interface GlobalConfig {
     notifyDmsOnly?: boolean;
   };
   [key: string]: unknown;
+}
+
+export function resolveSessionIdleTimeout(value: unknown, cliUrl?: string): number {
+  if (value === undefined) return 0;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error('sessionIdleTimeoutSeconds must be a non-negative integer in seconds (0 = disabled).');
+  }
+  if (value > 0 && cliUrl) {
+    throw new Error('sessionIdleTimeoutSeconds cannot be set with cliUrl; configure idle unloading on that runtime.');
+  }
+  return value;
 }
 
 export const DEFAULT_CONFIG: ChatConfig = {

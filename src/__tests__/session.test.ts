@@ -1208,6 +1208,20 @@ describe('Session', () => {
     assert.deepEqual(seen, [{ binary: 'copilot', githubToken: 'token-123', retain: false }]);
   });
 
+  it('spawns with the configured idle timer and cleanup logging without changing the disabled launch', () => {
+    const base = { binary: 'copilot' };
+    const enabled = Session['buildSharedClientOptions']({ ...base, sessionIdleTimeoutSeconds: 1800 });
+    assert.deepEqual(
+      enabled.runtime,
+      RuntimeConnection.forSpawnedStdio({ path: 'copilot', sessionIdleTimeoutSeconds: 1800 }),
+    );
+    assert.equal(enabled.observability?.logLevel, 'info');
+    assert.deepEqual(
+      Session['buildSharedClientOptions']({ ...base, sessionIdleTimeoutSeconds: 0 }),
+      Session['buildSharedClientOptions'](base),
+    );
+  });
+
   it('builds external-server client options when cliUrl is provided', () => {
     const clientOpts = (Session as any).buildSharedClientOptions({
       binary: 'copilot',
